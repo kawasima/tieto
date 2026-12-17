@@ -45,7 +45,15 @@ tieto-generator/target/tieto generate \
   --repository net.unit8.tieto.example.domain.OrderRepository \
   --db-url jdbc:postgresql://localhost:5432/tieto_example \
   --db-user tieto --db-password tieto \
-  --ai-provider claude-cli \
+  --ai-provider claude-cli --force \
+  --output-dir examples/vanilla/src/main/resources/db   # --force: the functions already exist
+# review the diff (edit it if needed), then accept it:
+tieto-generator/target/tieto verify \
+  --source-dir examples/vanilla/src/main/java \
+  --repository net.unit8.tieto.example.domain.OrderRepository \
+  --db-url jdbc:postgresql://localhost:5432/tieto_example \
+  --db-user tieto --db-password tieto \
   --output-dir examples/vanilla/src/main/resources/db
-# review the diff, run `(cd examples/vanilla && mvn verify)`, then commit if green
+(cd examples/vanilla && mvn verify)
+# commit only if both are green
 ```
