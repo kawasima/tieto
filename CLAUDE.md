@@ -26,34 +26,20 @@ Examples are standalone Maven projects (not submodules of the parent).
 
 ## Running the Examples
 
-Docker starts PostgreSQL with schema + test data. Functions are NOT pre-installed — use tieto-generator to deploy them.
+Docker starts PostgreSQL and loads everything in `src/main/resources/db` through `/docker-entrypoint-initdb.d`: the schema (`01_schema.sql`), the test data (`02_testdata.sql`) and the committed functions (`order_repository.sql`). The examples run as committed, with no generation step.
 
 ```bash
-# Build tieto CLI
 mvn install -DskipTests
-mvn package -pl tieto-generator -am -DskipTests
 
 # Vanilla (plain Java)
-cd examples/vanilla && docker compose up -d && cd ../..
-tieto-generator/target/tieto generate \
-  --source-dir examples/vanilla/src/main/java \
-  --repository net.unit8.tieto.example.domain.OrderRepository \
-  --db-url jdbc:postgresql://localhost:5432/tieto_example \
-  --db-user tieto --db-password tieto \
-  --ai-provider claude-cli --yes
-cd examples/vanilla && mvn exec:java && docker compose down && cd ../..
+cd examples/vanilla && docker compose up -d && mvn exec:java && docker compose down && cd ../..
 
 # Spring Boot
-cd examples/spring && docker compose up -d && cd ../..
-tieto-generator/target/tieto generate \
-  --source-dir examples/spring/src/main/java \
-  --repository net.unit8.tieto.example.domain.OrderRepository \
-  --db-url jdbc:postgresql://localhost:5432/tieto_example \
-  --db-user tieto --db-password tieto \
-  --ai-provider claude-cli --yes
-cd examples/spring && mvn spring-boot:run
+cd examples/spring && docker compose up -d && mvn spring-boot:run
 docker compose down && cd ../..
 ```
+
+Because the compose database already holds the functions, it cannot show that the committed SQL works on its own. To check that, run `tieto verify` against a database holding only `01_schema.sql`, as CI does. To regenerate the functions, follow the example's README (`generate --force`, then `tieto verify`, then the example's `mvn verify`).
 
 Docker PostgreSQL: `localhost:5432`, db=`tieto_example`, user=`tieto`, password=`tieto`
 
