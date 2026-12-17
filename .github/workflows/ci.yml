@@ -43,27 +43,30 @@ jobs:
       - name: Build the tieto CLI
         run: mvn -B --no-transfer-progress -q package -pl tieto-generator -DskipTests
 
+      # Each example's SQL is verified on a database that holds only its schema
+      # (no seed, no functions), so nothing already deployed can stand in for a
+      # function the file lacks.
       - name: tieto verify on the examples' committed SQL
         env:
           TIETO_DB_PASSWORD: tieto
         run: |
-          (cd examples/vanilla && docker compose up -d)
-          for i in $(seq 1 60); do
-            # TCP inside the container only answers once init scripts have finished.
-            if (cd examples/vanilla && docker compose exec -T postgres \
-                  psql -h 127.0.0.1 -U tieto -d tieto_example -c 'SELECT 1 FROM orders LIMIT 1') >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
           for example in vanilla spring; do
+            docker run -d --name verify-db -p 55432:5432 \
+              -e POSTGRES_DB=tieto_example -e POSTGRES_USER=tieto -e POSTGRES_PASSWORD=tieto \
+              postgres:16 >/dev/null
+            for i in $(seq 1 60); do
+              docker exec verify-db psql -h 127.0.0.1 -U tieto -d tieto_example -c 'SELECT 1' >/dev/null 2>&1 && break
+              sleep 1
+            done
+            docker exec -i verify-db psql -v ON_ERROR_STOP=1 -q -U tieto -d tieto_example \
+              < examples/$example/src/main/resources/db/01_schema.sql
             tieto-generator/target/tieto verify \
               --source-dir examples/$example/src/main/java \
               --repository net.unit8.tieto.example.domain.OrderRepository \
               --output-dir examples/$example/src/main/resources/db \
-              --db-url jdbc:postgresql://localhost:5432/tieto_example --db-user tieto
+              --db-url jdbc:postgresql://localhost:55432/tieto_example --db-user tieto
+            docker rm -f verify-db >/dev/null
           done
-          (cd examples/vanilla && docker compose down)
 
       - name: Upload JaCoCo coverage
         if: always()
