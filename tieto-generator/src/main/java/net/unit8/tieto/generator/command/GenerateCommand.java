@@ -114,10 +114,12 @@ public class GenerateCommand implements Callable<Integer> {
     private boolean force;
 
     @Option(names = "--verify", negatable = true, defaultValue = "true",
-            description = "In file mode, verify the whole SQL file as it will be written — the"
-                    + " functions generated now merged with those already in it — before writing:"
-                    + " CREATE each function and run the signature/read-smoke/injection checks inside"
-                    + " a transaction that is always rolled back, and refuse to write if any fails."
+            description = "In file mode, verify the whole SQL file as it will be committed — the"
+                    + " functions generated now merged with those already in it, or the file as it is"
+                    + " when nothing is generated — before writing: apply the file's exact text as"
+                    + " one script, with the repository's existing functions set aside, and run the"
+                    + " signature/read-smoke/injection checks, inside a transaction that is always"
+                    + " rolled back; refuse to write (exit 2) if any fails."
                     + " On by default; --no-verify skips it. Needs a dev/CI database with CREATE"
                     + " FUNCTION rights; the database is left unchanged. Deploy mode always verifies."
                     + " To re-check the file after a hand edit, run `tieto verify`.")
@@ -202,73 +204,81 @@ public class GenerateCommand implements Callable<Integer> {
             return 2;
         }
 
-        // File mode reads the committed SQL file first: it decides what already exists, and a file
-        // the generator cannot fully account for is refused now — before any AI call — never
-        // rewritten. The provenance header is set below, once the AI provider is known.
-        Path sqlFile = artifact.sqlFile(repoSpec.simpleName());
+        // File mode works on the module's committed SQL file — the one recorded in the pointer when
+        // there is one — and reads it first: it decides what already exists, and a file the generator
+        // cannot fully account for is refused now, before any AI call, never rewritten.
+        Path sqlFile;
         SqlFunctionFile committed = null;
         if ("file".equals(outputMode)) {
             try {
+                sqlFile = layout.resolveArtifact(repoSpec.simpleName(), artifact);
                 committed = SqlFunctionFile.load(sqlFile, repoSpec.simpleName(), "");
             } catch (GeneratorException e) {
                 System.err.println(e.getMessage());
                 return 2;
             }
+        } else {
+            sqlFile = null;
+            if (layout.recordedArtifact(repoSpec.simpleName()).isPresent()) {
+                System.err.println("Warning: deploy mode changes only the database. The committed SQL"
+                        + " file the Repository tests load, "
+                        + layout.relative(layout.recordedArtifact(repoSpec.simpleName()).get())
+                        + ", is not updated; generate in file mode to change what you commit.");
+            }
         }
 
-        // 2. Read DB schema
-        List<TableInfo> schema;
-        try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
-            schema = new SchemaReader().readSchema(conn);
-        }
-        System.out.println("Read " + schema.size() + " tables from database");
-
-        // 3. For each method, generate a PostgreSQL Function via AI
-        AiProvider ai = createAiProvider();
-        PromptBuilder promptBuilder = new PromptBuilder();
-        GeneratedSqlValidator validator = new GeneratedSqlValidator();
-
-        List<GeneratedFunction> functions = new ArrayList<>();
-        List<MethodSpec> generatedMethods = new ArrayList<>();
+        // 2. Decide what to generate. Only this needs the existing functions; the schema and the AI
+        //    are needed only when something is to be generated.
+        List<MethodSpec> toGenerate = new ArrayList<>();
         for (MethodSpec method : repoSpec.methods()) {
             String versionedName = FunctionNaming.functionName(repoSpec, method);
-
             boolean exists = committed != null ? committed.has(versionedName)
                     : functionExistsInDb(versionedName);
             if (!force && exists) {
                 System.out.println("Skipping " + versionedName + " (already exists)");
-                continue;
+            } else {
+                toGenerate.add(method);
             }
-
-            System.out.println("Generating function for: " + method.name() + " (v" + method.version() + ")...");
-            String prompt = promptBuilder.build(repoSpec, method, schema);
-            GeneratedFunction generated = ai.generateFunction(prompt);
-            // Never deploy or write unvalidated AI output: only the expected
-            // CREATE OR REPLACE FUNCTION is allowed, plus the _spec_to_sql helper
-            // when (and only when) the method takes a composable Specification.
-            validator.validate(generated.sqlBody(), versionedName, hasSpecParameter(method));
-            // Stamp tieto's ownership marker onto the validated SQL, so `functions prune` can later
-            // tell this function apart from a hand-written one that happens to match the naming shape.
-            functions.add(withOwnershipMarker(generated, repoSpec, method, versionedName));
-            generatedMethods.add(method);
-            System.out.println("  -> " + generated.functionName());
         }
 
-        if (functions.isEmpty()) {
-            System.out.println("No functions to generate (all versions up to date)");
-            if (committed != null && Files.exists(sqlFile)) {
-                layout.refreshPointer(repoSpec.simpleName(), sqlFile);
+        // 3. Generate each function via AI
+        List<GeneratedFunction> functions = new ArrayList<>();
+        AiProvider ai = null;
+        if (!toGenerate.isEmpty()) {
+            List<TableInfo> schema;
+            try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
+                schema = new SchemaReader().readSchema(conn);
             }
-            return 0;
+            System.out.println("Read " + schema.size() + " tables from database");
+            ai = createAiProvider();
+            PromptBuilder promptBuilder = new PromptBuilder();
+            GeneratedSqlValidator validator = new GeneratedSqlValidator();
+            for (MethodSpec method : toGenerate) {
+                String versionedName = FunctionNaming.functionName(repoSpec, method);
+                System.out.println("Generating function for: " + method.name() + " (v" + method.version() + ")...");
+                GeneratedFunction generated = ai.generateFunction(promptBuilder.build(repoSpec, method, schema));
+                // Never deploy or write unvalidated AI output: only the expected
+                // CREATE OR REPLACE FUNCTION is allowed, plus the _spec_to_sql helper
+                // when (and only when) the method takes a composable Specification.
+                validator.validate(generated.sqlBody(), versionedName, hasSpecParameter(method));
+                // Stamp tieto's ownership marker onto the validated SQL, so `functions prune` can later
+                // tell this function apart from a hand-written one that happens to match the naming shape.
+                functions.add(withOwnershipMarker(generated, repoSpec, method, versionedName));
+                System.out.println("  -> " + generated.functionName());
+            }
         }
 
         // 4. Output
         if ("deploy".equals(outputMode)) {
+            if (functions.isEmpty()) {
+                System.out.println("No functions to generate (all versions up to date)");
+                return 0;
+            }
             // Deploy and verify every function in one transaction: commit only if each
             // function's signature matches its method, each read smoke-runs without a SQL
             // error, and each spec probe proves leaf values are bound, not concatenated.
             List<DirectDeployer.DeployVerification> verifications =
-                    ArtifactVerifier.verificationsFor(repoSpec, generatedMethods);
+                    ArtifactVerifier.verificationsFor(repoSpec, toGenerate);
             try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
                 new DirectDeployer().deploy(conn, functions, verifications);
             }
@@ -276,28 +286,35 @@ public class GenerateCommand implements Callable<Integer> {
             return 0;
         }
 
-        // File mode: merge into the committed file, then verify the file as it will be written —
-        // not just this run's functions — so what is verified is what is committed.
-        if (!Files.exists(sqlFile)) {
+        // File mode. Whether anything was generated and whether the file is verified are separate
+        // questions: --verify always checks the exact text that is (or stays) committed.
+        if (!Files.exists(sqlFile) && !functions.isEmpty()) {
             committed = SqlFunctionFile.load(sqlFile, repoSpec.simpleName(), ai.provenance());
         }
         committed.putAll(functions);
-        if (verify) {
+        String text = functions.isEmpty() ? (Files.exists(sqlFile) ? Files.readString(sqlFile) : null)
+                : committed.render();
+        if (functions.isEmpty()) {
+            System.out.println("No functions to generate (all versions up to date)");
+        }
+        if (verify && text != null) {
             try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
-                ArtifactVerifier.verify(conn, repoSpec, committed);
+                ArtifactVerifier.verify(conn, repoSpec, committed, text);
             } catch (GeneratorException e) {
-                System.err.println("Refusing to write SQL: verification failed — " + e.getMessage()
-                        + "\nFix the interface/schema and regenerate, or re-run with --no-verify"
-                        + " to skip verification (not recommended for SQL you intend to commit).");
+                System.err.println((functions.isEmpty() ? "Verification of " + sqlFile + " failed — "
+                        : "Refusing to write SQL: verification failed — ") + e.getMessage()
+                        + "\nFix the SQL (or the interface/schema and regenerate), or re-run with"
+                        + " --no-verify to skip verification (not recommended for SQL you intend to"
+                        + " commit).");
                 return 2;
             }
-            System.out.println("Verified " + committed.blocks().size()
-                    + " function block(s) of " + sqlFile
-                    + " against the database (rolled back; no changes made)");
+            System.out.println("Verified " + sqlFile + " (" + committed.blocks().size()
+                    + " function block(s)) against the database (rolled back; no changes made)");
         }
-        committed.save(sqlFile);
-        System.out.println("Wrote " + sqlFile);
-        layout.refreshPointer(repoSpec.simpleName(), sqlFile);
+        if (!functions.isEmpty()) {
+            committed.save(sqlFile);
+            System.out.println("Wrote " + sqlFile);
+        }
         return 0;
     }
 

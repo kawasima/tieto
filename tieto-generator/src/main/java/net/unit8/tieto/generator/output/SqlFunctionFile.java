@@ -34,8 +34,10 @@ import java.util.regex.Pattern;
  * Only comment and blank lines may precede the first block, and only blank lines may sit between or
  * after blocks; every block must be closed by its own {@code -- tieto:end <name>} and every name
  * must be unique. A file that breaks any of these rules — including one with no markers at all,
- * written by hand — is refused with every problem listed, and never rewritten. Put anything else
- * (a {@code GRANT}, a note) inside the function's block or into your own migrations.</p>
+ * written by hand — is refused with every problem listed, and never rewritten. A block holds only
+ * its function, its spec helper and tieto's ownership comment ({@code verify} rejects anything else,
+ * such as a {@code GRANT}, which belongs in your own migrations); a note can be an SQL comment inside
+ * the block.</p>
  *
  * <p>Parsing keys only on the delimiter comment lines and ends a block on its own end marker, so an
  * ordinary dollar-quoted body is irrelevant (the one caveat: a body line that is itself exactly this
@@ -90,7 +92,7 @@ public final class SqlFunctionFile {
      *
      * @throws GeneratorException listing every line that breaks the format
      */
-    static SqlFunctionFile parse(String content, String source) {
+    public static SqlFunctionFile parse(String content, String source) {
         String[] lines = content.split("\r?\n", -1);
         Map<String, String> blocks = new TreeMap<>();
         StringBuilder header = new StringBuilder();
@@ -150,9 +152,10 @@ public final class SqlFunctionFile {
                     + " so it is left unchanged:\n  " + String.join("\n  ", problems)
                     + "\nEvery function must sit in its own '" + BEGIN_PREFIX + "<name>' … '"
                     + END_PREFIX + "<name>' block, with only comments before the first block and"
-                    + " only blank lines outside the blocks. Move anything else (a GRANT, a note)"
-                    + " inside the function's block or into your own migrations. A file written"
-                    + " before the markers existed needs each function wrapped in its block once.");
+                    + " only blank lines outside the blocks. Put a GRANT or any other statement in"
+                    + " your own migrations, and a note as an SQL comment inside the function's"
+                    + " block. A file written before the markers existed needs each function wrapped"
+                    + " in its block once.");
         }
         return new SqlFunctionFile(header.toString().stripTrailing(), blocks);
     }
@@ -184,21 +187,16 @@ public final class SqlFunctionFile {
         }
     }
 
-    /** Writes the file, creating its directory if needed. */
+    /** Writes {@link #render()} to the file atomically, creating its directory if needed. */
     public void save(Path file) {
-        try {
-            Path parent = file.toAbsolutePath().getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
-            }
-            Files.writeString(file, render());
-        } catch (IOException e) {
-            throw new GeneratorException("Failed to write " + file + ": " + e.getMessage(), e);
-        }
+        AtomicFiles.write(file, render());
     }
 
-    /** Renders the header followed by every block in name-sorted order, each wrapped in delimiters. */
-    String render() {
+    /**
+     * The file's text: the header followed by every block in name-sorted order, each wrapped in
+     * delimiters. This exact text is what {@code generate} verifies and then saves.
+     */
+    public String render() {
         StringBuilder sb = new StringBuilder();
         if (!header.isEmpty()) {
             sb.append(header).append("\n\n");

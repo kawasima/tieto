@@ -98,6 +98,25 @@ class ScaffoldTestCommandTest {
     }
 
     @Test
+    void theMigrationTheRefusalDescribesCanBeFollowedAsWritten() throws IOException {
+        fx.writeEarlierTestSetup(true, true);
+        assertThat(scaffold()).isEqualTo(2);
+        assertThat(fx.err()).contains("(1) move the old test out of src/test/java");
+
+        // (1) move the old test out of src/test/java, keeping it to copy assertions from
+        Path old = fx.module.resolve("src/test/java/com/example/OrderRepositoryRoundTripTest.java");
+        Path kept = fx.module.resolve("migrating/OrderRepositoryRoundTripTest.java");
+        Files.createDirectories(kept.getParent());
+        Files.move(old, kept);
+        // (2) delete the copy
+        Files.delete(fx.module.resolve("src/test/resources/tieto/order_repository_functions.sql"));
+        // (3) scaffold
+        assertThat(scaffold()).isZero();
+        assertThat(fx.testSource()).exists();
+        assertThat(kept).as("the old assertions are still there to port").exists();
+    }
+
+    @Test
     void noSeedLeavesTheSeedOut() throws IOException {
         assertThat(scaffold("--no-seed")).isZero();
         assertThat(Files.readString(fx.testSource())).doesNotContain("SEED_RESOURCE");

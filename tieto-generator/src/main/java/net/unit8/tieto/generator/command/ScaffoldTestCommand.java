@@ -14,12 +14,11 @@ import java.util.concurrent.Callable;
 
 /**
  * Scaffolds the acceptance test for a Repository — before any SQL exists, with no database and no
- * AI. The test loads the committed SQL file through the generator-owned pointer
- * {@code .tieto/<repository>.properties}, which this command writes (and {@code generate} keeps
- * current), so the test source never embeds the file's location.
+ * AI. It records the committed SQL file in {@code .tieto/<repository>.properties}, which every
+ * command then uses, and the test loads the file through that record, so the test source never
+ * embeds the file's location. Re-run it with {@code --output-file} to move the artifact.
  *
- * <p>The test source belongs to the developer once it exists: it is never overwritten. Re-running
- * this command only rewrites the pointer.</p>
+ * <p>The test source belongs to the developer once it exists: it is never overwritten.</p>
  */
 @Command(name = "scaffold-test",
         description = "Scaffold the Repository's acceptance test (JUnit + Testcontainers) that loads the"
@@ -79,9 +78,13 @@ public final class ScaffoldTestCommand implements Callable<Integer> {
                     + " pointer and the SQL file relative to the directory it runs in.");
         }
 
-        Path sqlFile = artifact.sqlFile(repo);
-        layout.writePointer(repo, sqlFile);
-        System.out.println("Wrote " + layout.pointer(repo) + " (names " + layout.relative(sqlFile) + ")");
+        Path sqlFile;
+        try {
+            sqlFile = layout.bindArtifact(repo, artifact);
+        } catch (net.unit8.tieto.generator.parser.GeneratorException e) {
+            System.err.println(e.getMessage());
+            return 2;
+        }
         if (!Files.exists(sqlFile)) {
             System.out.println(sqlFile + " does not exist yet: the test fails until `tieto generate`"
                     + " writes it.");

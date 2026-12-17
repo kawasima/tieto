@@ -18,8 +18,9 @@ import java.sql.Statement;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * {@code tieto verify} checks the committed file as it is after review: a hand edit that breaks the
- * body or the allowlist fails it, and the database is left unchanged either way.
+ * {@code tieto verify}, and {@code generate --verify}, check the committed file as it ships: the file
+ * the module records, its exact text applied as one script in its own order, on a database where the
+ * repository's existing functions cannot stand in for a missing one. The database is left unchanged.
  */
 @Testcontainers(disabledWithoutDocker = true)
 class VerifyCommandIntegrationTest {
@@ -58,11 +59,42 @@ class VerifyCommandIntegrationTest {
     }
 
     private int verify() {
-        return fx.run(new VerifyCommand(), "--source-dir", fx.sourceDir.toString(),
-                "--repository", "com.example.OrderRepository", "--output-file", sqlFile.toString(),
-                "--db-url", POSTGRES.getJdbcUrl(), "--db-user", POSTGRES.getUsername(),
-                "--db-password=" + POSTGRES.getPassword());
+        return verify("--output-file", sqlFile.toString());
     }
+
+    private int verify(String... location) {
+        java.util.List<String> args = new java.util.ArrayList<>(java.util.List.of(
+                "--source-dir", fx.sourceDir.toString(), "--repository", "com.example.OrderRepository",
+                "--db-url", POSTGRES.getJdbcUrl(), "--db-user", POSTGRES.getUsername(),
+                "--db-password=" + POSTGRES.getPassword()));
+        args.addAll(java.util.List.of(location));
+        return fx.run(new VerifyCommand(), args.toArray(String[]::new));
+    }
+
+    private void sql(String statement) throws SQLException {
+        try (Connection conn = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             Statement stmt = conn.createStatement()) {
+            stmt.execute(statement);
+        }
+    }
+
+    /** A second block, sorting before find_by_id, that find_by_id calls. */
+    private static final String HELPER_BLOCK = """
+            -- tieto:begin order_repository_a_v1
+            CREATE OR REPLACE FUNCTION order_repository_a_v1() RETURNS BIGINT LANGUAGE sql AS $$ SELECT 1::BIGINT $$;
+            -- tieto:end order_repository_a_v1
+            """;
+
+    /** find_by_id as a LANGUAGE sql function calling order_repository_a_v1, checked when created. */
+    private static final String CALLER_BLOCK = """
+            -- tieto:begin order_repository_find_by_id_v1
+            CREATE OR REPLACE FUNCTION order_repository_find_by_id_v1(p_id BIGINT)
+            RETURNS JSONB LANGUAGE sql AS $$
+                SELECT jsonb_build_object('id', o.id) FROM orders o WHERE o.id = p_id + order_repository_a_v1() - 1
+            $$;
+            -- tieto:end order_repository_find_by_id_v1
+            """;
 
     @Test
     void theCommittedFilePasses() throws IOException, SQLException {
@@ -96,5 +128,73 @@ class VerifyCommandIntegrationTest {
         Files.writeString(sqlFile, GOOD.replace("find_by_id_v1", "find_by_id_v0"));
         assertThat(verify()).isEqualTo(1);
         assertThat(fx.err()).contains("no block for order_repository_find_by_id_v1");
+    }
+
+    @Test
+    void aBlockMissingItsSemicolonFailsAlthoughEachStatementWouldRunAlone() throws IOException {
+        // Run block by block this would pass; applied as one file, the COMMENT runs into the next
+        // statement. Flyway and psql apply the file.
+        Files.writeString(sqlFile, GOOD.replace("tieto:generated repository=OrderRepository';",
+                "tieto:generated repository=OrderRepository'"));
+        assertThat(verify()).isEqualTo(1);
+        assertThat(fx.err()).contains("does not end with ';'");
+    }
+
+    @Test
+    void theFileIsAppliedInItsOwnOrderNotSortedByName() throws IOException {
+        // Sorted by name, the helper (a) would be created first and this would pass. In the file the
+        // caller comes first, so applying the file fails, and so must verify.
+        Files.writeString(sqlFile, CALLER_BLOCK + "\n" + HELPER_BLOCK);
+        assertThat(verify()).isEqualTo(1);
+        assertThat(fx.err()).contains("order_repository_a_v1");
+
+        Files.writeString(sqlFile, HELPER_BLOCK + "\n" + CALLER_BLOCK);
+        assertThat(verify()).as("the same blocks in a working order").isZero();
+    }
+
+    @Test
+    void aFunctionMissingFromTheFileIsNotCoveredByAnOldCopyInTheDatabase() throws IOException, SQLException {
+        // The verification database still has the helper from an earlier deploy; a database built
+        // from this file would not.
+        sql("CREATE OR REPLACE FUNCTION order_repository_a_v1() RETURNS BIGINT LANGUAGE sql AS $$ SELECT 1::BIGINT $$");
+        sql("COMMENT ON FUNCTION order_repository_a_v1() IS"
+                + " 'tieto:generated repository=OrderRepository method=a version=1'");
+        try {
+            Files.writeString(sqlFile, CALLER_BLOCK);
+            assertThat(verify()).isEqualTo(1);
+            assertThat(fx.err()).contains("order_repository_a_v1");
+        } finally {
+            sql("DROP FUNCTION order_repository_a_v1()");
+        }
+    }
+
+    @Test
+    void withARecordedArtifactVerifyChecksThatFileAndRefusesAnother() throws IOException {
+        Path recorded = dir.resolve("src/main/resources/db/R__orders.sql");
+        Files.createDirectories(recorded.getParent());
+        Files.writeString(recorded, GOOD.replace("LANGUAGE plpgsql", "LANGUAGE plpgsql SECURITY DEFINER"));
+        Files.writeString(sqlFile, GOOD);
+        assertThat(fx.run(new ScaffoldTestCommand(), "--source-dir", fx.sourceDir.toString(),
+                "--repository", "com.example.OrderRepository", "--output-file", recorded.toString(),
+                "--no-seed")).isZero();
+
+        assertThat(verify()).as("naming the stale sql/ file is refused").isEqualTo(2);
+        assertThat(fx.err()).contains("R__orders.sql");
+        assertThat(verify(new String[0])).as("no option: the recorded file, which is bad").isEqualTo(1);
+        assertThat(fx.err()).contains("R__orders.sql").contains("SECURITY DEFINER");
+    }
+
+    @Test
+    void generateVerifiesTheCommittedFileEvenWhenNothingIsGenerated() throws IOException {
+        // Every method already has its block, so nothing is generated and no AI is needed — but the
+        // file was hand-edited, and --verify must still check it.
+        Files.writeString(sqlFile, GOOD.replace("LANGUAGE plpgsql", "LANGUAGE plpgsql SECURITY DEFINER"));
+        int code = fx.run(new GenerateCommand(), "--source-dir", fx.sourceDir.toString(),
+                "--repository", "com.example.OrderRepository", "--output-file", sqlFile.toString(),
+                "--db-url", POSTGRES.getJdbcUrl(), "--db-user", POSTGRES.getUsername(),
+                "--db-password=" + POSTGRES.getPassword());
+        assertThat(code).isEqualTo(2);
+        assertThat(fx.out()).contains("No functions to generate");
+        assertThat(fx.err()).contains("SECURITY DEFINER");
     }
 }

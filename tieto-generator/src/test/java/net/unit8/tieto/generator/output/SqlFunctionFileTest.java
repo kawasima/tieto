@@ -92,14 +92,14 @@ class SqlFunctionFileTest {
     }
 
     @Test
-    void contentInsideABlockSurvivesAMergeOfAnotherBlock() throws IOException {
-        // A GRANT (or a note) belongs inside the function's block; there it is kept like the body.
+    void aReviewEditInsideABlockSurvivesAMergeOfAnotherBlock() throws IOException {
+        // A reviewer's edit (here a note as an SQL comment) is kept like the rest of the block.
         Files.writeString(file(), "-- tieto:begin order_repository_a_v1\n"
+                + "-- reviewed: uses idx_orders_customer_id\n"
                 + "CREATE OR REPLACE FUNCTION order_repository_a_v1() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\n"
-                + "GRANT EXECUTE ON FUNCTION order_repository_a_v1() TO app;\n"
                 + "-- tieto:end order_repository_a_v1\n");
         merge(fn("order_repository_b_v1"));
-        assertThat(read()).contains("GRANT EXECUTE ON FUNCTION order_repository_a_v1() TO app;");
+        assertThat(read()).contains("-- reviewed: uses idx_orders_customer_id");
     }
 
     @Test

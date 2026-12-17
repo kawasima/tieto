@@ -71,7 +71,15 @@ public final class GeneratedSqlValidator {
             allowed.add(expectedFunctionName + "_spec_to_sql");
         }
 
-        List<String> statements = splitTopLevelStatements(sql);
+        Split split = split(sql);
+        List<String> statements = split.statements();
+        if (allowOwnershipComments && split.unterminatedTail()) {
+            // A committed block is applied as part of one script: a statement missing its ';'
+            // runs into the next block and the whole file fails to apply.
+            throw new GeneratorException(expectedFunctionName
+                    + " does not end with ';' — applied as part of the whole file, its last statement"
+                    + " would run into the next block.");
+        }
         if (statements.isEmpty()) {
             throw new GeneratorException(
                     "Generated SQL for " + expectedFunctionName
@@ -422,6 +430,13 @@ public final class GeneratedSqlValidator {
      * preserved.
      */
     private static List<String> splitTopLevelStatements(String sql) {
+        return split(sql).statements();
+    }
+
+    /** The top-level statements, and whether text follows the last {@code ;} (an unterminated statement). */
+    private record Split(List<String> statements, boolean unterminatedTail) {}
+
+    private static Split split(String sql) {
         List<String> statements = new ArrayList<>();
         StringBuilder current = new StringBuilder();
         int i = 0;
@@ -459,8 +474,9 @@ public final class GeneratedSqlValidator {
             current.append(c);
             i++;
         }
+        boolean unterminated = !current.toString().isBlank();
         addIfNotBlank(statements, current);
-        return statements;
+        return new Split(statements, unterminated);
     }
 
     private static int endOfLine(String sql, int i) {

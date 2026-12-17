@@ -31,7 +31,10 @@ final class CommandFixture {
                 """);
     }
 
+    /** Runs a command; {@link #out()} and {@link #err()} then hold that run's output only. */
     int run(Object command, String... args) {
+        out.reset();
+        err.reset();
         PrintStream originalOut = System.out;
         PrintStream originalErr = System.err;
         System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));

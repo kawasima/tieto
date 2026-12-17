@@ -1,5 +1,7 @@
 package net.unit8.tieto.generator.command;
 
+import net.unit8.tieto.generator.parser.GeneratorException;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -8,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ModuleLayoutTest {
 
@@ -24,23 +27,67 @@ class ModuleLayoutTest {
     }
 
     @Test
-    void generateRefreshesThePointerOnlyWhenTheModuleUsesOne() throws IOException {
+    void withoutAPointerTheCommandLineOrTheDefaultDecides() {
         ModuleLayout layout = new ModuleLayout(module.resolve("src/main/java"));
+        assertThat(layout.resolveArtifact("OrderRepository", options(null, null)))
+                .isEqualTo(Path.of("sql/order_repository.sql"));
+        assertThat(layout.resolveArtifact("OrderRepository", options(null, Path.of("db/x.sql"))))
+                .isEqualTo(Path.of("db/x.sql"));
+    }
 
-        layout.refreshPointer("OrderRepository", module.resolve("sql/order_repository.sql"));
-        assertThat(layout.pointer("OrderRepository")).as("no scaffolded test, no pointer").doesNotExist();
+    @Test
+    void thePointerIsTheAnswerForEveryCommand() {
+        ModuleLayout layout = new ModuleLayout(module.resolve("src/main/java"));
+        layout.bindArtifact("OrderRepository", options(null, module.resolve("db/R__orders.sql")));
+        Path recorded = module.resolve("db/R__orders.sql");
 
-        layout.writePointer("OrderRepository", module.resolve("sql/order_repository.sql"));
-        layout.refreshPointer("OrderRepository", module.resolve("db/R__order_repository_functions.sql"));
-        assertThat(Files.readString(layout.pointer("OrderRepository")))
-                .contains("functions.file=db/R__order_repository_functions.sql")
-                .doesNotContain("sql/order_repository.sql");
+        assertThat(layout.resolveArtifact("OrderRepository", options(null, null)))
+                .as("no option: the recorded file, not sql/").isEqualTo(recorded);
+        assertThat(layout.resolveArtifact("OrderRepository", options(null, module.resolve("db/R__orders.sql"))))
+                .as("naming the same file is fine").isEqualTo(recorded);
+        assertThatThrownBy(() -> layout.resolveArtifact("OrderRepository",
+                options(null, module.resolve("sql/order_repository.sql"))))
+                .as("naming another file is refused, not an override")
+                .isInstanceOf(GeneratorException.class)
+                .hasMessageContaining("db/R__orders.sql")
+                .hasMessageContaining("scaffold-test --output-file");
+        assertThatThrownBy(() -> layout.resolveArtifact("OrderRepository",
+                options(module.resolve("sql"), null)))
+                .isInstanceOf(GeneratorException.class);
+    }
+
+    @Test
+    void movingTheArtifactRefusesToLeaveTheFunctionsBehind() throws IOException {
+        ModuleLayout layout = new ModuleLayout(module.resolve("src/main/java"));
+        Path old = module.resolve("sql/order_repository.sql");
+        Files.createDirectories(old.getParent());
+        Files.writeString(old, "-- functions\n");
+        layout.bindArtifact("OrderRepository", options(null, old));
+
+        Path moved = module.resolve("db/R__orders.sql");
+        assertThatThrownBy(() -> layout.bindArtifact("OrderRepository", options(null, moved)))
+                .isInstanceOf(GeneratorException.class)
+                .hasMessageContaining("Move it first");
+        assertThat(layout.resolveArtifact("OrderRepository", options(null, null)))
+                .as("the record is unchanged after a refused move").isEqualTo(old);
+
+        Files.createDirectories(moved.getParent());
+        Files.move(old, moved);
+        layout.bindArtifact("OrderRepository", options(null, moved));
+        assertThat(layout.resolveArtifact("OrderRepository", options(null, null))).isEqualTo(moved);
+    }
+
+    private static SqlArtifactOptions options(Path dir, Path file) {
+        SqlArtifactOptions o = new SqlArtifactOptions();
+        o.outputDir = dir;
+        o.outputFile = file;
+        return o;
     }
 
     @Test
     void thePointerIsAReadablePropertiesFile() throws IOException {
         ModuleLayout layout = new ModuleLayout(module.resolve("src/main/java"));
-        layout.writePointer("OrderRepository", module.resolve("db/a=b:c.sql"));
+        layout.bindArtifact("OrderRepository", options(null, module.resolve("db/a=b:c.sql")));
         java.util.Properties p = new java.util.Properties();
         try (var in = Files.newBufferedReader(layout.pointer("OrderRepository"))) {
             p.load(in);

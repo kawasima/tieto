@@ -1,5 +1,6 @@
 package net.unit8.tieto.generator.command;
 
+import net.unit8.tieto.generator.output.AtomicFiles;
 import net.unit8.tieto.generator.parser.FunctionNaming;
 import net.unit8.tieto.generator.parser.GeneratorException;
 
@@ -10,19 +11,20 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.stream.Stream;
 
 /**
  * The module a repository lives in, derived from {@code --source-dir}: its root is the directory
  * holding {@code src/main/java} — the working directory Maven, Gradle and IDEs run tests in.
  *
- * <p>It also owns the <em>artifact pointer</em> {@code .tieto/<repository>.properties}: the one place
- * that records where the committed SQL file is. The scaffolded test reads the SQL file through it, so
- * the developer-owned test source never embeds a path that depends on {@code --output-dir},
- * {@code --output-file} or the file layout. The pointer belongs to the generator: {@code scaffold-test}
- * writes it and {@code generate} rewrites it on every file-mode run, so it always names the file
- * that was just generated. Its location is fixed relative to the module root on purpose — no option
- * can move it, so every command finds the same one.</p>
+ * <p>It also owns the <em>artifact pointer</em> {@code .tieto/<repository>.properties}: the record of
+ * which file is the repository's committed SQL. Once it exists it is the single answer for every
+ * command — {@code generate} writes that file, {@code verify} checks it, the scaffolded test loads it
+ * — so they cannot drift apart through a forgotten or mistyped option. Naming a different file on the
+ * command line is an error, not an override. Only {@code scaffold-test} records or moves it, so moving
+ * the artifact is always a deliberate step. Its location is fixed relative to the module root — no
+ * option can move it — so every command finds the same one.</p>
  */
 final class ModuleLayout {
 
@@ -99,29 +101,97 @@ final class ModuleLayout {
         return moduleRoot.resolve(pointerRelative(repositorySimpleName));
     }
 
-    /** Writes (or rewrites) the pointer so it names {@code sqlFile}. Returns whether it changed. */
-    boolean writePointer(String repositorySimpleName, Path sqlFile) {
+    /** The file the pointer records, resolved against the module root, or empty if there is no pointer. */
+    Optional<Path> recordedArtifact(String repositorySimpleName) {
         Path pointer = pointer(repositorySimpleName);
-        String content = "# Written by tieto-generator; do not edit. The Repository tests load the committed\n"
-                + "# SQL file named here (relative to the module root). `tieto generate` keeps it current.\n"
+        if (!Files.exists(pointer)) {
+            return Optional.empty();
+        }
+        Properties properties = new Properties();
+        try (var in = Files.newBufferedReader(pointer)) {
+            properties.load(in);
+        } catch (IOException e) {
+            throw new GeneratorException("Failed to read " + pointer + ": " + e.getMessage(), e);
+        }
+        String file = properties.getProperty(POINTER_KEY);
+        if (file == null || file.isBlank()) {
+            throw new GeneratorException(pointer + " has no " + POINTER_KEY
+                    + "; run `tieto scaffold-test` to record the SQL file again.");
+        }
+        return Optional.of(moduleRoot.resolve(file));
+    }
+
+    /**
+     * The committed SQL file every command must use. With a pointer, the pointer decides: naming the
+     * same file is accepted, naming another is refused, because the scaffolded test, {@code generate}
+     * and {@code verify} would then be looking at different files. Without one, the file named on the
+     * command line, else the default.
+     */
+    Path resolveArtifact(String repositorySimpleName, SqlArtifactOptions options) {
+        Optional<Path> explicit = options.explicit(repositorySimpleName);
+        Optional<Path> recorded = recordedArtifact(repositorySimpleName);
+        if (recorded.isPresent()) {
+            if (explicit.isPresent() && !same(explicit.get(), recorded.get())) {
+                throw new GeneratorException(pointer(repositorySimpleName) + " records "
+                        + relative(recorded.get()) + " as the committed SQL file, but this command names "
+                        + relative(explicit.get()) + ". Drop the option to use the recorded file, or, to"
+                        + " move the artifact, move the file and run `tieto scaffold-test --output-file "
+                        + relative(explicit.get()) + "`.");
+            }
+            return recorded.get();
+        }
+        return explicit.orElseGet(() -> SqlArtifactOptions.defaultFile(repositorySimpleName));
+    }
+
+    /**
+     * Records the committed SQL file for {@code scaffold-test}, the one command allowed to move it.
+     * Moving refuses to leave the functions behind: the old file must have been moved to the new
+     * location first.
+     */
+    Path bindArtifact(String repositorySimpleName, SqlArtifactOptions options) {
+        Optional<Path> recorded = recordedArtifact(repositorySimpleName);
+        Path target = options.explicit(repositorySimpleName)
+                .orElseGet(() -> recorded.orElseGet(() -> SqlArtifactOptions.defaultFile(repositorySimpleName)));
+        if (recorded.isPresent() && !same(recorded.get(), target)) {
+            Path old = recorded.get();
+            if (Files.exists(old) && !Files.exists(target)) {
+                throw new GeneratorException("The committed SQL file is " + relative(old) + ". Move it"
+                        + " first (e.g. `git mv " + relative(old) + " " + relative(target) + "`), then run"
+                        + " this again; otherwise the next generate would start an empty file and the"
+                        + " functions in the old one would no longer be tested.");
+            }
+            if (Files.exists(old)) {
+                System.err.println("Warning: " + relative(old) + " still exists but is no longer the"
+                        + " committed SQL file; delete it so nothing loads it by mistake.");
+            }
+        }
+        if (writePointer(repositorySimpleName, target)) {
+            System.out.println("Recorded " + relative(target) + " as the committed SQL file in "
+                    + pointer(repositorySimpleName));
+        }
+        return target;
+    }
+
+    private static boolean same(Path a, Path b) {
+        return a.toAbsolutePath().normalize().equals(b.toAbsolutePath().normalize());
+    }
+
+    /** Writes (or rewrites) the pointer so it names {@code sqlFile}. Returns whether it changed. */
+    private boolean writePointer(String repositorySimpleName, Path sqlFile) {
+        Path pointer = pointer(repositorySimpleName);
+        String content = "# Written by `tieto scaffold-test`; do not edit. The committed SQL file of this\n"
+                + "# repository (relative to the module root): generate writes it, verify checks it,\n"
+                + "# and the Repository tests load it. Move it with `tieto scaffold-test --output-file`.\n"
                 + POINTER_KEY + "=" + escapeProperty(relative(sqlFile)) + "\n";
         try {
             if (Files.exists(pointer) && Files.readString(pointer).equals(content)) {
                 return false;
             }
-            Files.createDirectories(pointer.toAbsolutePath().getParent());
-            Files.writeString(pointer, content);
-            return true;
         } catch (IOException e) {
-            throw new GeneratorException("Failed to write " + pointer + ": " + e.getMessage(), e);
+            throw new GeneratorException("Failed to read " + pointer + ": " + e.getMessage(), e);
         }
-    }
-
-    /** Rewrites the pointer to name {@code sqlFile} if the module has one (i.e. it uses scaffolded tests). */
-    void refreshPointer(String repositorySimpleName, Path sqlFile) {
-        if (Files.exists(pointer(repositorySimpleName)) && writePointer(repositorySimpleName, sqlFile)) {
-            System.out.println("Updated " + pointer(repositorySimpleName) + " to name " + relative(sqlFile));
-        }
+        AtomicFiles.write(pointer, content);
+        return true;
     }
 
     private static String escapeProperty(String value) {
@@ -164,10 +234,13 @@ final class ModuleLayout {
         }
         return Optional.of("Found a test setup from an earlier tieto-generator that tests a copy of the"
                 + " functions instead of the committed SQL file:\n  " + String.join("\n  ", found)
-                + "\nThat test would keep passing against the stale copy. Migrate it first: delete the"
-                + " copy, run `tieto scaffold-test` to create the pointer "
-                + pointerRelative(repositorySimpleName) + " and a new test, move your assertions into"
-                + " the new test, and delete the old one.");
+                + "\nThat test would keep passing against the stale copy. Migrate it in this order:"
+                + " (1) move the old test out of src/test/java (keep it outside the module to copy"
+                + " from); (2) delete the copy; (3) run `tieto scaffold-test`, which records the SQL"
+                + " file in " + pointerRelative(repositorySimpleName) + " and writes a new test;"
+                + " (4) port your assertions into the new test, then delete the old one. Check any"
+                + " other test of your own that loads SQL for the same problem; this detects only"
+                + " the default locations and resource name.");
     }
 
     private static boolean mentions(Path file, String text) {

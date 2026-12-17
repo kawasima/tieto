@@ -58,16 +58,24 @@ public final class VerifyCommand implements Callable<Integer> {
         }
         RepositorySpec repoSpec = new RepositoryParser().parse(sourceDir, repositoryClassName);
         FunctionNaming.checkNoCollisions(repoSpec);
-        Path sqlFile = artifact.sqlFile(repoSpec.simpleName());
+        ModuleLayout layout = new ModuleLayout(sourceDir);
+        Path sqlFile;
+        try {
+            sqlFile = layout.resolveArtifact(repoSpec.simpleName(), artifact);
+        } catch (GeneratorException e) {
+            System.err.println(e.getMessage());
+            return 2;
+        }
         if (!Files.exists(sqlFile)) {
             System.err.println(sqlFile + " does not exist; nothing to verify.");
             return 2;
         }
         try {
-            SqlFunctionFile file = SqlFunctionFile.load(sqlFile, repoSpec.simpleName(), "");
-            ArtifactVerifier.checkStatically(repoSpec, file);
+            // The text on disk is what ships: parse it for the static checks, apply it unchanged.
+            String text = Files.readString(sqlFile);
+            SqlFunctionFile file = SqlFunctionFile.parse(text, sqlFile.toString());
             try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
-                ArtifactVerifier.verify(conn, repoSpec, file);
+                ArtifactVerifier.verify(conn, repoSpec, file, text);
             }
             System.out.println("Verified " + file.blocks().size() + " function block(s) of " + sqlFile
                     + " (rolled back; no changes made)");
