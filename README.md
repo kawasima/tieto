@@ -122,7 +122,9 @@ tieto scaffold-test \
 
 This writes `<Repo>AcceptanceTest.java`: the Testcontainers wiring, a `@BeforeEach` that rebuilds the database (drops and recreates the `public` schema, then loads your schema, your seed and the committed functions), the proxy setup, and one stub per method. Finders with simple arguments get a smoke assertion to replace with real ones; a `save` paired with a finder that reads back by one of the saved object's fields gets a round-trip assertion; everything else is a `@Disabled` stub with a `// TODO`. You write the assertions. Point it at your fixtures with `--schema-sql` and `--seed-sql` (classpath resources), or pass `--no-seed`; place the source with `--test-output-dir`. The test needs Docker and, being named `*Test`, runs under `mvn test`; rename it to `*IT` and configure failsafe if you keep Docker tests out of the unit phase.
 
-The test does not name the SQL file. It reads `.tieto/<repository>.properties` in the module root, a small file the generator owns and that names the committed SQL file. `scaffold-test` writes it, and every `tieto generate` in file mode rewrites it to name the file it just wrote. Moving the SQL — another `--output-dir`, a Flyway `--output-file` — therefore never requires editing the test, and the test cannot keep reading a file you moved away from. Commit `.tieto/` with the test. Once the test source exists, no command overwrites it; re-running `scaffold-test` only rewrites the pointer. Delete the test if you want a fresh scaffold.
+`scaffold-test` also records which file is the committed SQL in `.tieto/<repository>.properties` in the module root. From then on that record answers for every command: `generate` writes that file, `verify` checks it, and the test loads it, so you no longer pass `--output-dir` or `--output-file`. Naming a different file to `generate` or `verify` is an error, not an override, so a forgotten or mistyped option cannot make them look at a different file than the test. To move the SQL (into a Flyway migration, say), move the file and run `scaffold-test --output-file <new path>`; it refuses while the old file still holds functions and the new one does not exist. Commit `.tieto/` with the test. Once the test source exists, no command overwrites it. Delete the test if you want a fresh scaffold.
+
+If the module has a test from an earlier tieto-generator that loads `src/test/resources/tieto/<repository>_functions.sql`, every command stops until it is migrated, because that copy goes stale. Move the old test out of `src/test/java`, delete the copy, run `scaffold-test`, port the assertions into the new test and delete the old one. The check looks only at the default locations and that resource name, so also check any other test of your own that loads SQL.
 
 Writing the tests first is the recommended order, but not what makes them independent. You can also generate first and write the assertions afterwards; what matters is that the expected values come from the specification and the fixture, never from what the candidate SQL returned.
 
@@ -137,7 +139,7 @@ tieto generate \
   --repository net.unit8.tieto.example.domain.OrderRepository \
   --db-url jdbc:postgresql://localhost:5432/tieto_example \
   --db-user tieto --db-password tieto \
-  --ai-provider claude-cli   # writes sql/order_repository.sql (--output-dir to change)
+  --ai-provider claude-cli   # writes the file .tieto/ records, else sql/order_repository.sql
 
 # Direct deploy to the database (local/dev iteration): --yes selects and confirms deploy mode
 tieto generate ... --ai-provider claude-cli --yes
@@ -187,16 +189,16 @@ The generator does not deploy *arbitrary* AI output blindly. In `deploy` mode ev
 
 The smoke and injection-probe calls exercise the function body, so they run inside a savepoint that is always rolled back — only the `CREATE`s are committed. A read-shaped body that mutates data (a `DELETE`/`DROP` inside `$$ … $$`) therefore cannot persist that change at deploy time; its effects are undone with the savepoint even when the deploy succeeds.
 
-**`file` mode verifies too, and writes nothing on failure.** `file` mode runs the same checks by default (`--verify`) on the whole file as it is about to be written: the functions generated now, merged with every block already in the file. It applies them to the target database inside a transaction that is **always rolled back**, and refuses to write the file if any check fails; the database is left unchanged. This needs a dev/CI database with `CREATE FUNCTION` rights; point `--db-url` at one. Skip it with `--no-verify` (not recommended for SQL you intend to commit). This is a *structural* gate (allowlisted statements only, no `SECURITY DEFINER`, created, references resolve, Specification values bind). Behavioural correctness is your Repository tests' job (step 3).
+**`file` mode verifies too, and writes nothing on failure.** `file` mode runs the same checks by default (`--verify`) on the whole file as it will be committed: the functions generated now merged with every block already in the file, or, when nothing needs generating, the file as it is. It applies the file's exact text as one script, in the file's order, as Flyway or `psql` would, inside a transaction that is **always rolled back**. Before that it drops the repository's existing functions inside the same transaction, so a function missing from the file cannot pass because the verification database still has an old copy. It refuses to write the file if any check fails (exit 2); the database is left unchanged. This needs a dev/CI database with `CREATE FUNCTION` rights; point `--db-url` at one. Skip it with `--no-verify` (not recommended for SQL you intend to commit). This is a *structural* gate (allowlisted statements only, no `SECURITY DEFINER`, created, references resolve, Specification values bind). Behavioural correctness is your Repository tests' job (step 3).
 
 **Re-verify after a hand edit.** `--verify` checks the file when `generate` writes it. If you edit the SQL during review, run the same checks on the file as committed, without regenerating anything:
 
 ```bash
 tieto verify --source-dir src/main/java --repository ...OrderRepository \
-  --output-dir src/main/resources/db --db-url ... --db-user ...
+  --db-url ... --db-user ...
 ```
 
-It also confirms that every current method has a block. Run it in CI next to your tests.
+It reads the file `.tieto/` records (or the one `--output-dir`/`--output-file` names, when there is no record), and also confirms that every current method has a block and that every `_spec_to_sql` helper a block calls is defined in the file. Run it in CI next to your tests, against a database holding only your schema.
 
 **What these checks do not guarantee.** They constrain the *shape* of the SQL (allowlisted statement type, expected function name, signature) and exercise read and Specification functions, but they do not validate the *logic* inside a function body. A body that is `CREATE OR REPLACE FUNCTION …` of the expected name but contains `DELETE FROM orders` or `DROP TABLE …` inside its `$$ … $$` passes the allowlist. The injection probe runs only for Specification methods — a plain finder like `findByName(String)` that builds dynamic SQL by string concatenation is not injection-probed. Writes and methods taking a domain or Specification argument are not behaviorally smoked at all (synthetic arguments can't be guaranteed to satisfy constraints). Treat the AI provider endpoint as part of your trust boundary, and read the generated SQL before it runs in production.
 
@@ -213,13 +215,14 @@ cp tieto-generator/target/tieto /usr/local/bin/
 
 The generated SQL is **idempotent** — every function is `CREATE OR REPLACE FUNCTION`, and bumping `@FunctionVersion` adds a new `…_vN` name while the old one stays — so the committed file behaves like a database migration you can re-apply safely. Keep the table DDL in your normal *versioned* migrations (they run first) and treat the repository functions as an artifact that is re-applied whenever it changes.
 
-**Flyway** — a *repeatable* migration is the natural fit. Point the generator at the migration file itself with `--output-file`:
+**Flyway** — a *repeatable* migration is the natural fit. Record the migration file itself as the committed SQL:
 
 ```bash
-tieto generate ... --output-file src/main/resources/db/migration/R__order_repository_functions.sql
+tieto scaffold-test ... --output-file src/main/resources/db/migration/R__order_repository_functions.sql
+tieto generate ...    # writes that file; no location option needed from now on
 ```
 
-Pass the same `--output-file` on every run. It is the one file the generator checks for existing functions, merges new ones into and points the emitted test at; renaming the output by hand afterwards would leave the next run writing a second file.
+`generate`, `verify` and the test all use the recorded file. To move an existing file there, `git mv` it first, then run the `scaffold-test` line.
 
 Flyway re-runs an `R__` migration whenever its checksum changes and always *after* the versioned `V__` migrations that create the tables — so the functions land after the schema they reference, and a regeneration re-applies automatically. Coexisting `…_v1`, `…_v2` versions live side by side in the one file. (Because tieto's merge-write emits functions in a stable, name-sorted order, an unchanged regeneration leaves the checksum untouched.)
 
