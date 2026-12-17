@@ -69,28 +69,29 @@ public final class DirectDeployer {
     }
 
     /**
-     * Applies and verifies the functions exactly as {@link #deploy} — same CREATEs, same
-     * per-savepoint checks — but <em>always rolls the transaction back</em> instead of committing,
-     * so the database is left untouched. This is the structural gate before writing SQL to a file
-     * for commit: it proves every function is created, its body's table/column references resolve
-     * (a class-42 error is caught only on first call), and Specification leaf values are bound —
-     * without changing the database. Throws {@link GeneratorException} if any check fails.
+     * Verifies a SQL <em>script</em> the way it will be applied: the script is executed as one
+     * statement batch, in its own order, against the database as it is — exactly the text a
+     * migration tool or {@code psql} would apply — then each verification runs in its own savepoint.
+     * The transaction is always rolled back, which undoes every transactional change; what
+     * PostgreSQL does not roll back (a sequence advanced by {@code nextval}, effects outside the
+     * database) is not undone, so use a database meant for verification.
      *
      * @param conn the database connection (no transaction in progress; needs CREATE FUNCTION rights)
-     * @param functions the generated functions to verify
-     * @param verifications checks to run (signature, read smoke, injection probe)
+     * @param script the SQL text exactly as it is (or will be) committed
+     * @param verifications checks to run after the script
      */
-    public void verifyOnly(Connection conn, List<GeneratedFunction> functions,
-                           List<DeployVerification> verifications) {
+    public void verifyScript(Connection conn, String script, List<DeployVerification> verifications) {
         beginTransaction(conn);
         try {
-            executeAll(conn, functions);
+            try (Statement stmt = conn.createStatement()) {
+                stmt.execute(script);
+            } catch (SQLException e) {
+                throw new GeneratorException("Applying the SQL file failed: " + e.getMessage(), e);
+            }
             verify(conn, verifications);
         } catch (SQLException e) {
             throw new GeneratorException("Verification failed: " + e.getMessage(), e);
         } finally {
-            // Verification only: never commit. Roll the whole thing back so the DB is unchanged;
-            // any verifier RuntimeException/Error propagates after the rollback.
             rollback(conn);
             restoreAutoCommit(conn);
         }

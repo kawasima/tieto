@@ -23,9 +23,53 @@ jobs:
           cache: maven
 
       # ubuntu-latest ships with Docker, so the *IntegrationTest classes run
-      # against Testcontainers PostgreSQL during `verify`.
-      - name: Build, test and verify
+      # against Testcontainers PostgreSQL during `verify`. `install` (not just
+      # `verify`) so the examples below resolve the snapshot built here.
+      - name: Build, test, verify and install
+        run: mvn -B --no-transfer-progress install
+
+      # The examples are standalone projects, not modules of this reactor, so the
+      # build above does not run their acceptance tests. Run them as a user would.
+      - name: Acceptance tests of the vanilla example
+        working-directory: examples/vanilla
         run: mvn -B --no-transfer-progress verify
+
+      - name: Acceptance tests of the Spring example
+        working-directory: examples/spring
+        run: mvn -B --no-transfer-progress verify
+
+      # Structural checks on the SQL the examples commit, exactly as a project
+      # would run them in its CI after review edits.
+      - name: Build the tieto CLI
+        run: mvn -B --no-transfer-progress -q package -pl tieto-generator -DskipTests
+
+      # Each example's SQL is verified on a database that holds only its schema
+      # (no seed, no functions), so nothing already deployed can stand in for a
+      # function the file lacks.
+      - name: tieto verify on the examples' committed SQL
+        env:
+          TIETO_DB_PASSWORD: tieto
+        run: |
+          for example in vanilla spring; do
+            # Let Docker pick a free host port: a fixed one can collide with an
+            # ephemeral port already taken on the runner.
+            docker run -d --name verify-db -p 127.0.0.1::5432 \
+              -e POSTGRES_DB=tieto_example -e POSTGRES_USER=tieto -e POSTGRES_PASSWORD=tieto \
+              postgres:16 >/dev/null
+            for i in $(seq 1 60); do
+              docker exec verify-db psql -h 127.0.0.1 -U tieto -d tieto_example -c 'SELECT 1' >/dev/null 2>&1 && break
+              sleep 1
+            done
+            docker exec -i verify-db psql -v ON_ERROR_STOP=1 -q -U tieto -d tieto_example \
+              < examples/$example/src/main/resources/db/01_schema.sql
+            port=$(docker port verify-db 5432/tcp | head -n1 | sed 's/.*://')
+            tieto-generator/target/tieto verify \
+              --source-dir examples/$example/src/main/java \
+              --repository net.unit8.tieto.example.domain.OrderRepository \
+              --output-dir examples/$example/src/main/resources/db \
+              --db-url jdbc:postgresql://127.0.0.1:$port/tieto_example --db-user tieto
+            docker rm -f verify-db >/dev/null
+          done
 
       - name: Upload JaCoCo coverage
         if: always()

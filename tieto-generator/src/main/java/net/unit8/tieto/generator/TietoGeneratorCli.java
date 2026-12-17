@@ -2,6 +2,8 @@ package net.unit8.tieto.generator;
 
 import net.unit8.tieto.generator.command.FunctionsCommand;
 import net.unit8.tieto.generator.command.GenerateCommand;
+import net.unit8.tieto.generator.command.ScaffoldTestCommand;
+import net.unit8.tieto.generator.command.VerifyCommand;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 
@@ -14,6 +16,8 @@ import picocli.CommandLine.Command;
         description = "Generate PostgreSQL Functions from Repository interfaces",
         subcommands = {
                 GenerateCommand.class,
+                ScaffoldTestCommand.class,
+                VerifyCommand.class,
                 FunctionsCommand.class
         })
 public class TietoGeneratorCli implements Runnable {

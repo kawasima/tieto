@@ -87,16 +87,59 @@ public interface OrderRepository {
 
 `@FunctionVersion` is optional — defaults to v1 if omitted. Bump the version number when you change the function spec, and tieto-generator will generate a new version while the old one remains deployed.
 
-### 3. Generate PostgreSQL Functions with tieto-generator
+### 3. Write the Repository tests — the acceptance criteria
+
+Write the acceptance tests before you generate the SQL. The Repository interface describes the intended behaviour; the tests turn it into concrete criteria. The generated SQL is a candidate implementation, not the authority on what the Repository should do, so the criteria must be set independently of it and stay under your control. Whether you type every assertion yourself or let an assistant draft them matters less than that: the expected values come from the specification, not from running the candidate, and you approve them.
+
+tieto's split makes this practical. The Java side is a plain interface, so the tests drive the Repository through the real tieto proxy against PostgreSQL, and any function body that passes them is acceptable — whether an AI or a person wrote it.
+
+Two fixtures are yours to author; tieto never generates them:
+
+- **The table DDL.** In tieto's split, tables are the human's side. Keep them in your normal versioned migrations.
+- **The seed data.** Plain `INSERT` SQL — in the examples, `db/02_testdata.sql`, which docker-compose also loads into the local dev database. A seed for acceptance tests has to do more than look representative: it has to make a plausible wrong implementation fail. If the newest order of a customer also has the highest id, `ORDER BY created_at DESC` and `ORDER BY id DESC` return the same rows and the test cannot tell them apart. So choose values that separate the candidates you can foresee: insertion order that differs from the expected order, an order with no lines (an `INNER JOIN` would drop it), a row exactly at a `findBy(spec)` threshold (`>=` vs `>`), two rows that share one condition but not the other (an `And` that ignores a leaf).
+
+```java
+@Test
+void findByCustomerIdReturnsOrdersNewestFirst() {
+    // seed: CUST-001 has orders 1 (06-10), 2 (06-15) and 4 (06-01, no lines).
+    // created_at DESC is 2, 1, 4 — not id ASC (1, 2, 4), id DESC (4, 2, 1) or created_at ASC (4, 1, 2).
+    assertThat(repo.findByCustomerId("CUST-001")).extracting(Order::id).containsExactly(2L, 1L, 4L);
+}
+```
+
+Not every test depends on the seed. A pure read (`findById`, `findByCustomerId`, a `findBy(spec)`) needs the rows it asserts on to exist already. A write-then-read round trip (`save`, then read it back) inserts the rows it asserts on, though it may still need reference rows that foreign keys point at. If no test needs pre-existing rows, you need no seed file at all (`--no-seed` below). A round trip has one blind spot: if `save` and the finder make the same mistake (both scale `unit_price` by 100, say), the Java values still match while the stored rows are wrong. Where the stored form matters, also assert the rows with plain SQL — the tables are yours, so their shape is part of what you specify.
+
+Each test must also start from the fixture it assumes. Rebuild or reset the data before every test so that one test's writes never reach another's reads; the examples reload the seed in `@BeforeEach`.
+
+You can scaffold the test class before any SQL exists — it needs neither a database nor an AI:
 
 ```bash
-# Default: write reviewable SQL to a file (no --yes needed). Review it, commit it, apply it.
+tieto scaffold-test \
+  --source-dir src/main/java \
+  --repository net.unit8.tieto.example.domain.OrderRepository \
+  --output-dir src/main/resources/db     # where the committed SQL file will be
+```
+
+This writes `<Repo>AcceptanceTest.java`: the Testcontainers wiring, a `@BeforeEach` that rebuilds the database (drops and recreates the `public` schema, then loads your schema, your seed and the committed functions), the proxy setup, and one stub per method. Finders with simple arguments get a smoke assertion to replace with real ones; a `save` paired with a finder that reads back by one of the saved object's fields gets a round-trip assertion; everything else is a `@Disabled` stub with a `// TODO`. You write the assertions. Point it at your fixtures with `--schema-sql` and `--seed-sql` (classpath resources), or pass `--no-seed`; place the source with `--test-output-dir`. The test needs Docker and, being named `*Test`, runs under `mvn test`; rename it to `*IT` and configure failsafe if you keep Docker tests out of the unit phase.
+
+`scaffold-test` also records which file is the committed SQL in `.tieto/<repository>.properties` in the module root. From then on that record answers for every command: `generate` writes that file, `verify` checks it, and the test loads it, so you no longer pass `--output-dir` or `--output-file`. Naming a different file to `generate` or `verify` is an error, not an override, so a forgotten or mistyped option cannot make them look at a different file than the test. To move the SQL (into a Flyway migration, say), move the file and run `scaffold-test --output-file <new path>`; it refuses while the old file still holds functions and the new one does not exist. Commit `.tieto/` with the test. Once the test source exists, no command overwrites it. Delete the test if you want a fresh scaffold.
+
+If the module has a test from an earlier tieto-generator that loads `src/test/resources/tieto/<repository>_functions.sql`, every command stops until it is migrated, because that copy goes stale. Move the old test out of `src/test/java`, delete the copy, run `scaffold-test`, port the assertions into the new test and delete the old one. The check looks only at the default locations and that resource name, so also check any other test of your own that loads SQL.
+
+Writing the tests first is the recommended order, but not what makes them independent. You can also generate first and write the assertions afterwards; what matters is that the expected values come from the specification and the fixture, never from what the candidate SQL returned.
+
+The examples' `OrderRepositoryIntegrationTest` (vanilla) and `OrderServiceIntegrationTest` (Spring, which also proves `@Transactional` rollback) are complete versions of these tests, and their seed is built as described above.
+
+### 4. Generate PostgreSQL Functions with tieto-generator
+
+```bash
+# Default: write reviewable SQL to a file (no --yes needed). Accept it in step 5 before committing.
 tieto generate \
   --source-dir src/main/java \
   --repository net.unit8.tieto.example.domain.OrderRepository \
   --db-url jdbc:postgresql://localhost:5432/tieto_example \
   --db-user tieto --db-password tieto \
-  --ai-provider claude-cli   # writes sql/order_repository.sql (--output-dir to change)
+  --ai-provider claude-cli   # writes the file .tieto/ records, else sql/order_repository.sql
 
 # Direct deploy to the database (local/dev iteration): --yes selects and confirms deploy mode
 tieto generate ... --ai-provider claude-cli --yes
@@ -120,7 +163,20 @@ tieto generate ... --db-user tieto --ai-provider claude   # prompts for the key,
 
 The AI reads the Repository interface Javadoc + the live database schema and produces PostgreSQL Functions. **By default `generate` writes the SQL to a file** (`--output-mode file`) so you review it, commit it, and apply it deliberately — the production workflow. Deploying straight to the database is the exception: pass `--yes` (which selects `deploy` mode and confirms it), reserved for local/dev iteration. An explicit `--output-mode` always wins; with none, `--yes` means `deploy` and its absence means `file`.
 
-If a function version already exists in the database, it is skipped. Use `--force` to regenerate.
+A function version that already exists is skipped: in `file` mode one that has a block in the committed SQL file, in `deploy` mode one already in the database. `--force` regenerates every current version anyway. It only selects what is regenerated: each regenerated function replaces its own block in the SQL file, and other blocks (a superseded `…_v1` kept for a rolling deploy, for instance) stay.
+
+#### The committed SQL file
+
+The generator manages one SQL file per repository, `<output-dir>/<repository>.sql` or the `--output-file` you name. Each function, together with its `_spec_to_sql` helper if it has one, sits in its own block:
+
+```sql
+-- tieto:begin order_repository_find_by_id_v1
+CREATE OR REPLACE FUNCTION order_repository_find_by_id_v1(p_id BIGINT) ...;
+COMMENT ON FUNCTION order_repository_find_by_id_v1 IS 'tieto:generated ...';
+-- tieto:end order_repository_find_by_id_v1
+```
+
+A regeneration replaces only the blocks it regenerates and keeps every other block as it is, including your review edits. Blocks are written in name order, so diffs stay small and a Flyway checksum changes only when a function does. The generator never drops content it cannot account for, so the format is strict. Only comments may come before the first block, and only blank lines may sit between or after blocks. Every block must be closed by its own end marker, and every name must be unique. If a file breaks any of these rules, `generate` refuses it before calling the AI, lists the offending lines and leaves the file untouched. A file without markers (written by hand, or by an earlier tieto-generator) is converted once by wrapping each function in its block. A `GRANT` or other statement belongs in your own migrations; a note can be a comment inside the function's block.
 
 #### Verifying generated functions
 
@@ -133,19 +189,22 @@ The generator does not deploy *arbitrary* AI output blindly. In `deploy` mode ev
 
 The smoke and injection-probe calls exercise the function body, so they run inside a savepoint that is always rolled back — only the `CREATE`s are committed. A read-shaped body that mutates data (a `DELETE`/`DROP` inside `$$ … $$`) therefore cannot persist that change at deploy time; its effects are undone with the savepoint even when the deploy succeeds.
 
-**`file` mode verifies too, and writes nothing on failure.** So the SQL you review and commit is at least structurally valid, `file` mode runs the *same* checks by default (`--verify`): it applies the functions to the target database inside a transaction that is **always rolled back** and refuses to write the file if any check fails — the database is left unchanged. This needs a dev/CI database with `CREATE FUNCTION` rights; point `--db-url` at one. Skip it with `--no-verify` (not recommended for SQL you intend to commit). This is a *structural* gate (created, references resolve, Specification values bind) — behavioural correctness is your Repository tests' job (see `--emit-test`).
+**`file` mode verifies too, and writes nothing on failure.** `file` mode runs the same checks by default (`--verify`) on the whole file as it will be committed: the functions generated now merged with every block already in the file, or, when nothing needs generating, the file as it is. It applies the file's exact text as one script, in the file's order, as Flyway or `psql` would, to the database as it is, inside a transaction that is **always rolled back**. It refuses to write the file if any check fails (exit 2). The rollback undoes every transactional change, but not what PostgreSQL never rolls back, such as a sequence advanced by `nextval` in a smoked body, so point `--db-url` at a dev/CI database meant for verification, with `CREATE FUNCTION` rights.
+
+What the check proves depends on that database, and the generator does not change it to suit. Against a database holding only your schema, it shows the file builds a fresh environment by itself: nothing already deployed can stand in for a function the file lacks. Against a database holding the previously released functions, it shows the file can be applied over them, which a fresh database cannot show: `CREATE OR REPLACE FUNCTION` refuses to rename a parameter or change a return type, so a regeneration that does either fails only there. Check both when you release with a repeatable migration; CI here does the first. Skip it with `--no-verify` (not recommended for SQL you intend to commit). This is a *structural* gate (allowlisted statements only, no `SECURITY DEFINER`, created, references resolve, Specification values bind). Behavioural correctness is your Repository tests' job (step 3).
+
+**Re-verify after a hand edit.** `--verify` checks the file when `generate` writes it. If you edit the SQL during review, run the same checks on the file as committed, without regenerating anything:
+
+```bash
+tieto verify --source-dir src/main/java --repository ...OrderRepository \
+  --db-url ... --db-user ...
+```
+
+It reads the file `.tieto/` records (or the one `--output-dir`/`--output-file` names, when there is no record), and also confirms that every current method has a block and that every `_spec_to_sql` helper a block calls is defined in the file. Run it in CI next to your tests, against a database holding only your schema.
 
 **What these checks do not guarantee.** They constrain the *shape* of the SQL (allowlisted statement type, expected function name, signature) and exercise read and Specification functions, but they do not validate the *logic* inside a function body. A body that is `CREATE OR REPLACE FUNCTION …` of the expected name but contains `DELETE FROM orders` or `DROP TABLE …` inside its `$$ … $$` passes the allowlist. The injection probe runs only for Specification methods — a plain finder like `findByName(String)` that builds dynamic SQL by string concatenation is not injection-probed. Writes and methods taking a domain or Specification argument are not behaviorally smoked at all (synthetic arguments can't be guaranteed to satisfy constraints). Treat the AI provider endpoint as part of your trust boundary, and read the generated SQL before it runs in production.
 
 **Recommended production posture.** Review is the real guard here: use `--output-mode file` to write the SQL out, review it, and apply it deliberately; reserve direct deploy (`--yes`) for local/dev iteration. As defense-in-depth, run with **least-privilege database roles** — the generator rejects `SECURITY DEFINER`, so these functions execute with the privileges of the role that *calls* them, not the role that deployed them. Restricting the deploy role alone does not stop a destructive body: it would run on the first real call with the application's runtime privileges (a smoked read *does* exercise the body at deploy time, but inside a savepoint that is always rolled back, so its side effects never persist). Scope both roles — the deploy role to `CREATE FUNCTION` in the target schema (not `DROP`/`TRUNCATE` of unrelated objects), and the application's runtime role to only what the legitimate repository functions need — so a destructive body's blast radius is limited to objects that role can already touch.
-
-For domain-level verification — does the Repository behave correctly with real domain objects? — generate a round-trip test:
-
-```bash
-tieto generate ... --emit-test
-```
-
-This emits a JUnit + Testcontainers test (`<Repo>RoundTripTest.java`) plus the functions as a test resource. In `deploy` mode the resource is read back complete from the database (`pg_get_functiondef`), so it includes every repository function regardless of how many were regenerated this run. The test drives the Repository through the real tieto-core proxy against a PostgreSQL container loaded with your schema and seed data. Finders with simple arguments get an automatic smoke assertion; a `save` paired with a finder that reads back by one of the saved object's fields gets an automatic round-trip assertion; everything else is a `@Disabled` scaffold with a `// TODO` to fill in (building a valid aggregate that satisfies foreign keys is left to you). The test source is not overwritten on regeneration unless `--force` (so your edits survive), and `--emit-test` works even when all functions already exist. Customize the layout with `--test-output-dir`, `--test-resources-dir`, `--schema-sql`, and `--seed-sql`.
 
 The `tieto` command is built as a [Really Executable JAR](https://picocli.info/#_really_executable_jar):
 
@@ -158,12 +217,14 @@ cp tieto-generator/target/tieto /usr/local/bin/
 
 The generated SQL is **idempotent** — every function is `CREATE OR REPLACE FUNCTION`, and bumping `@FunctionVersion` adds a new `…_vN` name while the old one stays — so the committed file behaves like a database migration you can re-apply safely. Keep the table DDL in your normal *versioned* migrations (they run first) and treat the repository functions as an artifact that is re-applied whenever it changes.
 
-**Flyway** — a *repeatable* migration is the natural fit. Point the generator at your migration directory and name the file `R__…`:
+**Flyway** — a *repeatable* migration is the natural fit. Record the migration file itself as the committed SQL:
 
 ```bash
-tieto generate ... --output-dir src/main/resources/db/migration
-# then commit it as R__order_repository_functions.sql
+tieto scaffold-test ... --output-file src/main/resources/db/migration/R__order_repository_functions.sql
+tieto generate ...    # writes that file; no location option needed from now on
 ```
+
+`generate`, `verify` and the test all use the recorded file. To move an existing file there, `git mv` it first, then run the `scaffold-test` line.
 
 Flyway re-runs an `R__` migration whenever its checksum changes and always *after* the versioned `V__` migrations that create the tables — so the functions land after the schema they reference, and a regeneration re-applies automatically. Coexisting `…_v1`, `…_v2` versions live side by side in the one file. (Because tieto's merge-write emits functions in a stable, name-sorted order, an unchanged regeneration leaves the checksum untouched.)
 
@@ -173,7 +234,19 @@ Flyway re-runs an `R__` migration whenever its checksum changes and always *afte
 
 **Removing old versions.** A repeatable migration has no "down", so it can never drop a superseded `…_vN` — those accumulate. `tieto functions list --source-dir … --repository … --db-url …` classifies a repository's deployed functions as **current** (match a declared method at its `@FunctionVersion`), **superseded** (an old version of a still-declared method), or **orphaned** (no matching method — removed/renamed). `tieto functions prune …` drops them — **dry-run by default** (it prints what it would drop), superseded-only, `--yes` to execute, `--keep-last N` to retain the newest N per method as a rollback cushion, and `--include-orphaned` to also drop orphans (off by default, since an orphan may belong to a sibling repository). It never touches current functions, and drops in a single transaction. Crucially, prune only removes functions it can prove it generated: `generate` stamps each function with an ownership marker (`COMMENT ON FUNCTION … IS 'tieto:generated …'`), and prune skips anything unmarked — a hand-written function that happens to match the `…_vN` naming shape is left alone (use `--include-unmanaged` to override, e.g. to clean up a deployment that predates the marker). Only run it once no deployed code still calls the old version (during a rolling deploy, old instances may still call `…_v{N-1}`), so it is a deliberate operational step, never wired into `generate`.
 
-### 4. Use the Repository from your application
+### 5. Validate and accept the generated SQL
+
+`tieto generate` succeeding does not mean the SQL is accepted. Generation stops at the structural checks; it does not run your Repository tests. Accept the SQL only when all three checks below pass. Each one answers a different question, so none of them can stand in for another.
+
+| Check | What it decides | Who runs it |
+|---|---|---|
+| Structural verification | Only the expected functions, no `SECURITY DEFINER`, created, signatures match the methods, references resolve, Specification values are bound | tieto-generator: `--verify` during `generate`, `tieto verify` on the file as committed |
+| Behavioural acceptance | The Repository does what it is meant to do | Your tests from step 3, e.g. `mvn verify` |
+| Implementation review | Side effects, safety, performance and maintainability are acceptable | A reviewer reading the SQL diff |
+
+Run every check against the SQL file you are about to commit, not against a copy: the examples load `db/order_repository.sql` into the test container, the scaffolded test reads the file its pointer names, and `tieto verify` reads the file itself. If a check fails, the candidate is rejected. Fix the interface Javadoc or the schema and regenerate (`--force`), or edit the SQL by hand. Then run the checks again — after a hand edit that means `tieto verify` as well as the tests. Commit the SQL only after all three checks have passed.
+
+### 6. Use the Repository from your application
 
 **Standalone (plain Java):**
 

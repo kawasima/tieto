@@ -8,8 +8,8 @@ run the example without any AI generation step.
 ## Run
 
 ```bash
-docker compose up -d          # loads schema (01), seed (02), and functions (03)
-mvn exec:java -pl examples/vanilla
+docker compose up -d          # loads schema (01), seed (02), and functions (order_repository.sql)
+mvn exec:java
 docker compose down
 ```
 
@@ -25,7 +25,7 @@ committed SQL is accepted only if they pass. As a Testcontainers test it runs un
 `test`), so `mvn test` stays green without Docker.
 
 ```bash
-mvn -pl examples/vanilla verify   # runs the Testcontainers test; needs Docker
+mvn verify   # in examples/vanilla; runs the Testcontainers test; needs Docker
 ```
 
 This is the recommended lifecycle: write the tests, generate (or hand-write) the SQL, and commit it
@@ -45,7 +45,15 @@ tieto-generator/target/tieto generate \
   --repository net.unit8.tieto.example.domain.OrderRepository \
   --db-url jdbc:postgresql://localhost:5432/tieto_example \
   --db-user tieto --db-password tieto \
-  --ai-provider claude-cli \
+  --ai-provider claude-cli --force \
+  --output-dir examples/vanilla/src/main/resources/db   # --force: the functions already exist
+# review the diff (edit it if needed), then accept it:
+tieto-generator/target/tieto verify \
+  --source-dir examples/vanilla/src/main/java \
+  --repository net.unit8.tieto.example.domain.OrderRepository \
+  --db-url jdbc:postgresql://localhost:5432/tieto_example \
+  --db-user tieto --db-password tieto \
   --output-dir examples/vanilla/src/main/resources/db
-# review the diff, run `mvn -pl examples/vanilla verify`, then commit if green
+(cd examples/vanilla && mvn verify)
+# commit only if both are green
 ```

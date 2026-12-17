@@ -49,7 +49,7 @@ public final class OwnershipMarker {
     }
 
     /** The {@code repository=} value recorded in the marker, or null if absent/unmarked. */
-    static String repositoryOf(String comment) {
+    public static String repositoryOf(String comment) {
         if (comment == null) {
             return null;
         }

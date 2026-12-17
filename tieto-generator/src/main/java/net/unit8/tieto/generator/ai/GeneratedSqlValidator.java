@@ -46,13 +46,73 @@ public final class GeneratedSqlValidator {
      *         define the expected function
      */
     public void validate(String sql, String expectedFunctionName, boolean allowSpecHelper) {
+        validate(sql, expectedFunctionName, allowSpecHelper, false);
+    }
+
+    /**
+     * Validates one block of the committed SQL file with the same allowlist as {@link #validate},
+     * additionally accepting tieto's ownership marker — a plain
+     * {@code COMMENT ON FUNCTION <allowed name> IS '<literal>'} — which {@code generate} appends to
+     * every function it writes. Anything else a reviewer added to the block (a {@code GRANT}, a
+     * {@code SECURITY DEFINER}, a second function) is rejected exactly as it would be from the AI.
+     */
+    public CommittedBlock validateCommitted(String sql, String expectedFunctionName, boolean allowSpecHelper) {
+        return validate(sql, expectedFunctionName, allowSpecHelper, true);
+    }
+
+    /**
+     * {@link #validateCommitted(String, String, boolean)} for a block with no current method to say
+     * whether it is a Specification function (a superseded or removed version): the block's own
+     * statements decide — it is one if it declares {@code <name>_spec_to_sql}.
+     */
+    public CommittedBlock validateCommitted(String sql, String expectedFunctionName) {
+        boolean declaresHelper = false;
+        for (String statement : splitTopLevelStatements(sql)) {
+            Matcher head = CREATE_FUNCTION_HEAD.matcher(statement);
+            if (head.lookingAt() && functionName(head).equals(expectedFunctionName + "_spec_to_sql")) {
+                declaresHelper = true;
+            }
+        }
+        return validate(sql, expectedFunctionName, declaresHelper, true);
+    }
+
+    /**
+     * What a valid committed block contains, as parsed rather than as text: the functions its
+     * statements create, the {@code repository=} recorded by each tieto ownership comment, and the
+     * function bodies with literals and comments blanked out — what the bodies actually execute.
+     */
+    public record CommittedBlock(Set<String> declared, Set<String> markerRepositories, String bodyCode) {
+
+        /** Whether a body calls {@code function}, outside literals and comments. */
+        public boolean calls(String function) {
+            return Pattern.compile("(?i)(?<![\\w$\"])\"?" + Pattern.quote(function) + "\"?\\s*\\(")
+                    .matcher(bodyCode).find();
+        }
+    }
+
+    private static final Pattern OWNERSHIP_COMMENT = Pattern.compile(
+            "(?is)\\s*COMMENT\\s+ON\\s+FUNCTION\\s+(?:\"([^\"]+)\"|([A-Za-z_]\\w*))\\s+IS\\s+'((?:[^']|'')*)'\\s*");
+
+    private CommittedBlock validate(String sql, String expectedFunctionName, boolean allowSpecHelper,
+                          boolean allowOwnershipComments) {
+        Set<String> declared = new LinkedHashSet<>();
+        Set<String> markerRepositories = new LinkedHashSet<>();
+        StringBuilder bodyCode = new StringBuilder();
         Set<String> allowed = new LinkedHashSet<>();
         allowed.add(expectedFunctionName);
         if (allowSpecHelper) {
             allowed.add(expectedFunctionName + "_spec_to_sql");
         }
 
-        List<String> statements = splitTopLevelStatements(sql);
+        Split split = split(sql);
+        List<String> statements = split.statements();
+        if (allowOwnershipComments && split.unterminatedTail()) {
+            // A committed block is applied as part of one script: a statement missing its ';'
+            // runs into the next block and the whole file fails to apply.
+            throw new GeneratorException(expectedFunctionName
+                    + " does not end with ';' — applied as part of the whole file, its last statement"
+                    + " would run into the next block.");
+        }
         if (statements.isEmpty()) {
             throw new GeneratorException(
                     "Generated SQL for " + expectedFunctionName
@@ -61,6 +121,24 @@ public final class GeneratedSqlValidator {
 
         boolean definedExpected = false;
         for (String statement : statements) {
+            if (allowOwnershipComments) {
+                Matcher comment = OWNERSHIP_COMMENT.matcher(statement);
+                if (comment.matches()) {
+                    String commented = comment.group(1) != null
+                            ? comment.group(1) : comment.group(2).toLowerCase(java.util.Locale.ROOT);
+                    if (!allowed.contains(commented)) {
+                        throw new GeneratorException("SQL for " + expectedFunctionName
+                                + " comments on an unexpected function '" + commented
+                                + "'; expected one of " + allowed);
+                    }
+                    String text = comment.group(3).replace("''", "'");
+                    if (text.startsWith(net.unit8.tieto.generator.output.OwnershipMarker.PREFIX)) {
+                        markerRepositories.add(String.valueOf(
+                                net.unit8.tieto.generator.output.OwnershipMarker.repositoryOf(text)));
+                    }
+                    continue;
+                }
+            }
             Matcher head = CREATE_FUNCTION_HEAD.matcher(statement);
             if (!head.lookingAt()) {
                 throw new GeneratorException(
@@ -76,6 +154,11 @@ public final class GeneratedSqlValidator {
             }
             if (name.equals(expectedFunctionName)) {
                 definedExpected = true;
+            }
+            declared.add(name);
+            String code = functionBody(statement);
+            if (code != null) {
+                bodyCode.append(stripLiteralsAndComments(code)).append('\n');
             }
             checkNotSecurityDefiner(statement, name);
             if (allowSpecHelper) {
@@ -100,6 +183,8 @@ public final class GeneratedSqlValidator {
                     "Generated SQL does not define the expected function "
                             + expectedFunctionName);
         }
+        return new CommittedBlock(Set.copyOf(declared), Set.copyOf(markerRepositories),
+                bodyCode.toString());
     }
 
     /**
@@ -390,6 +475,13 @@ public final class GeneratedSqlValidator {
      * preserved.
      */
     private static List<String> splitTopLevelStatements(String sql) {
+        return split(sql).statements();
+    }
+
+    /** The top-level statements, and whether text follows the last {@code ;} (an unterminated statement). */
+    private record Split(List<String> statements, boolean unterminatedTail) {}
+
+    private static Split split(String sql) {
         List<String> statements = new ArrayList<>();
         StringBuilder current = new StringBuilder();
         int i = 0;
@@ -427,8 +519,9 @@ public final class GeneratedSqlValidator {
             current.append(c);
             i++;
         }
+        boolean unterminated = !current.toString().isBlank();
         addIfNotBlank(statements, current);
-        return statements;
+        return new Split(statements, unterminated);
     }
 
     private static int endOfLine(String sql, int i) {

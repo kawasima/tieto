@@ -25,7 +25,7 @@ rolled back with it**. The committed SQL is accepted only if these tests pass. A
 tests they run under `verify` (not `test`), so `mvn test` stays green without Docker:
 
 ```bash
-mvn -pl examples/spring verify   # needs Docker
+mvn verify   # in examples/spring; needs Docker
 ```
 
 ## API
@@ -74,7 +74,15 @@ tieto-generator/target/tieto generate \
   --repository net.unit8.tieto.example.domain.OrderRepository \
   --db-url jdbc:postgresql://localhost:5432/tieto_example \
   --db-user tieto --db-password tieto \
-  --ai-provider claude-cli \
+  --ai-provider claude-cli --force \
+  --output-dir examples/spring/src/main/resources/db   # --force: the functions already exist
+# review the diff (edit it if needed), then accept it:
+tieto-generator/target/tieto verify \
+  --source-dir examples/spring/src/main/java \
+  --repository net.unit8.tieto.example.domain.OrderRepository \
+  --db-url jdbc:postgresql://localhost:5432/tieto_example \
+  --db-user tieto --db-password tieto \
   --output-dir examples/spring/src/main/resources/db
-# review the diff, run `mvn -pl examples/spring verify`, then commit if green
+(cd examples/spring && mvn verify)
+# commit only if both are green
 ```

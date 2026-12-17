@@ -29,11 +29,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Behavioural tests for {@link OrderRepository}, driven through the real tieto proxy against a
  * PostgreSQL container loaded with the committed schema + functions + seed.
  *
- * <p>These tests are the acceptance gate for the generated/committed {@code 03_functions.sql}:
+ * <p>These tests are the acceptance gate for the generated/committed {@code order_repository.sql}:
  * the developer writes them to express what each method must do, and the SQL — whether authored by
  * AI or by hand — is accepted only if they pass. The schema and functions are loaded once by the
  * container's init (exactly as production does via docker-compose); the seed is reset before each
  * test so the assertions run against a known, isolated fixture.</p>
+ *
+ * <p>The seed ({@code 02_testdata.sql}) is chosen to tell a correct function from a plausible wrong
+ * one, not just to be representative: each assertion below names the mistake it rules out.</p>
  */
 @Testcontainers
 class OrderRepositoryIntegrationTest {
@@ -78,6 +81,14 @@ class OrderRepositoryIntegrationTest {
     }
 
     @Test
+    void findByIdReturnsAnOrderWithNoLinesWithAnEmptyLineList() {
+        // Order 4 has no lines: an INNER JOIN to order_lines would lose the order entirely.
+        Order order = repo.findById(4L).orElseThrow();
+        assertThat(order.status()).isEqualTo(OrderStatus.SHIPPED);
+        assertThat(order.lines()).isEmpty();
+    }
+
+    @Test
     void findByIdReturnsEmptyForAMissingOrder() {
         assertThat(repo.findById(9999L)).isEmpty();
     }
@@ -87,8 +98,9 @@ class OrderRepositoryIntegrationTest {
     @Test
     void findByCustomerIdReturnsAllMatchesNewestFirst() {
         List<Order> orders = repo.findByCustomerId("CUST-001");
-        // Two seeded CUST-001 orders, ordered by creation date descending (id 2 is newer than id 1).
-        assertThat(orders).extracting(Order::id).containsExactly(2L, 1L);
+        // created_at DESC is 2, 1, 4 — unlike id ASC (1, 2, 4), id DESC (4, 2, 1) and created_at ASC
+        // (4, 1, 2), so ordering by the wrong key or not at all fails. Order 4 has no lines.
+        assertThat(orders).extracting(Order::id).containsExactly(2L, 1L, 4L);
         assertThat(orders).allSatisfy(o -> assertThat(o.customerId()).isEqualTo("CUST-001"));
     }
 
@@ -124,30 +136,38 @@ class OrderRepositoryIntegrationTest {
     // --- updateStatus -----------------------------------------------------------------------
 
     @Test
-    void updateStatusIsReflectedOnRead() throws SQLException {
-        inTransaction(() -> repo.updateStatus(2L, OrderStatus.SHIPPED));
-        assertThat(repo.findById(2L).orElseThrow().status()).isEqualTo(OrderStatus.SHIPPED);
+    void updateStatusChangesOnlyTheGivenOrder() throws SQLException {
+        inTransaction(() -> repo.updateStatus(2L, OrderStatus.DELIVERED));
+        assertThat(repo.findById(2L).orElseThrow().status()).isEqualTo(OrderStatus.DELIVERED);
+        // An UPDATE missing its WHERE clause would pass the check above; the others must be untouched.
+        assertThat(repo.findById(1L).orElseThrow().status()).isEqualTo(OrderStatus.CONFIRMED);
+        assertThat(repo.findById(3L).orElseThrow().status()).isEqualTo(OrderStatus.SHIPPED);
+        assertThat(repo.findById(4L).orElseThrow().status()).isEqualTo(OrderStatus.SHIPPED);
+        assertThat(repo.findById(5L).orElseThrow().status()).isEqualTo(OrderStatus.CONFIRMED);
     }
 
     // --- findBy (composable Specification) --------------------------------------------------
     // The assertions are the oracle: each result must satisfy the specification.
 
     @Test
-    void findByForCustomerReturnsOnlyThatCustomersOrders() {
+    void findByForCustomerReturnsAllOfThatCustomersOrdersNewestFirst() {
+        // All three CUST-001 orders, none missing, in created_at DESC order (see findByCustomerId).
         List<Order> orders = repo.findBy(new OrderSpec.ForCustomer("CUST-001"));
-        assertThat(orders).isNotEmpty()
-                .allSatisfy(o -> assertThat(o.customerId()).isEqualTo("CUST-001"));
+        assertThat(orders).extracting(Order::id).containsExactly(2L, 1L, 4L);
     }
 
     @Test
-    void findByHighValueReturnsOrdersWhoseLineTotalMeetsTheThreshold() {
-        // order 1 = 2*29.99 + 1*49.99 = 109.97 ; order 3 = 1*29.99 + 5*14.99 = 104.94 ; order 2 = 29.97
+    void findByHighValueIncludesAnOrderWhoseLineTotalEqualsTheThreshold() {
+        // Totals: 1 = 109.97, 3 = 104.94, 5 = 100.00 (exactly the threshold), 2 = 29.97, 4 = no lines.
+        // "meets the threshold" is >=: a > comparison would drop order 5.
         List<Order> orders = repo.findBy(new OrderSpec.HighValue(new BigDecimal("100")));
-        assertThat(orders).extracting(Order::id).containsExactlyInAnyOrder(1L, 3L);
+        assertThat(orders).extracting(Order::id).containsExactly(3L, 5L, 1L);
     }
 
     @Test
     void findByAndCombinesLeavesConjunctively() {
+        // CONFIRMED alone is {1, 5} and CUST-001 alone is {2, 1, 4}: only their intersection is {1},
+        // so an implementation that drops either leaf (or treats And as Or) fails.
         List<Order> orders = repo.findBy(new OrderSpec.And(List.of(
                 new OrderSpec.ForCustomer("CUST-001"),
                 new OrderSpec.HasStatus(OrderStatus.CONFIRMED))));
@@ -156,18 +176,22 @@ class OrderRepositoryIntegrationTest {
 
     @Test
     void findByNotAndCreatedAfterCompose() {
+        // Created after 06-05: {2, 3, 5, 1}; not CUST-002 removes 3 and 5. Ignoring Not gives {3, 5},
+        // dropping the Not leaf gives all four, dropping CreatedAfter brings back order 4.
         List<Order> orders = repo.findBy(new OrderSpec.And(List.of(
                 new OrderSpec.CreatedAfter(LocalDateTime.of(2024, 6, 5, 0, 0)),
                 new OrderSpec.Not(new OrderSpec.ForCustomer("CUST-002")))));
-        assertThat(orders).extracting(Order::id).containsExactly(2L);
+        assertThat(orders).extracting(Order::id).containsExactly(2L, 1L);
     }
 
     @Test
     void findByOrIsDisjunctive() {
+        // Each branch contributes its own order: PENDING is {2}, HighValue(105) is {1} (order 3 at
+        // 104.94 just misses). Dropping a branch, or treating Or as And (empty), fails.
         List<Order> orders = repo.findBy(new OrderSpec.Or(List.of(
-                new OrderSpec.HasStatus(OrderStatus.SHIPPED),
-                new OrderSpec.HighValue(new BigDecimal("130")))));
-        assertThat(orders).extracting(Order::id).containsExactly(3L);
+                new OrderSpec.HasStatus(OrderStatus.PENDING),
+                new OrderSpec.HighValue(new BigDecimal("105")))));
+        assertThat(orders).extracting(Order::id).containsExactly(2L, 1L);
     }
 
     @Test

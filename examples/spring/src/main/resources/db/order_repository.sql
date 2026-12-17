@@ -5,6 +5,36 @@
 -- self-contained (docker compose loads this file at init). Either way, the acceptance gate is the
 -- Repository tests in src/test — see OrderServiceIntegrationTest.
 
+-- tieto:begin order_repository_find_by_customer_id_v1
+-- OrderRepository.findByCustomerId(String customerId) -> List<Order>
+CREATE OR REPLACE FUNCTION order_repository_find_by_customer_id_v1(p_customer_id TEXT)
+RETURNS SETOF JSONB
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RETURN QUERY
+    SELECT jsonb_build_object(
+        'id', o.id,
+        'customerId', o.customer_id,
+        'status', o.status,
+        'createdAt', o.created_at,
+        'lines', COALESCE((
+            SELECT jsonb_agg(jsonb_build_object(
+                'productId', ol.product_id,
+                'quantity', ol.quantity,
+                'unitPrice', ol.unit_price
+            ) ORDER BY ol.id)
+            FROM order_lines ol WHERE ol.order_id = o.id
+        ), '[]'::jsonb)
+    )
+    FROM orders o
+    WHERE o.customer_id = p_customer_id
+    ORDER BY o.created_at DESC, o.id DESC;
+END;
+$$;
+-- tieto:end order_repository_find_by_customer_id_v1
+
+-- tieto:begin order_repository_find_by_id_v1
 -- OrderRepository.findById(Long id) -> Optional<Order>
 CREATE OR REPLACE FUNCTION order_repository_find_by_id_v1(p_id BIGINT)
 RETURNS JSONB
@@ -33,34 +63,9 @@ BEGIN
     RETURN result;
 END;
 $$;
+-- tieto:end order_repository_find_by_id_v1
 
--- OrderRepository.findByCustomerId(String customerId) -> List<Order>
-CREATE OR REPLACE FUNCTION order_repository_find_by_customer_id_v1(p_customer_id TEXT)
-RETURNS SETOF JSONB
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    RETURN QUERY
-    SELECT jsonb_build_object(
-        'id', o.id,
-        'customerId', o.customer_id,
-        'status', o.status,
-        'createdAt', o.created_at,
-        'lines', COALESCE((
-            SELECT jsonb_agg(jsonb_build_object(
-                'productId', ol.product_id,
-                'quantity', ol.quantity,
-                'unitPrice', ol.unit_price
-            ) ORDER BY ol.id)
-            FROM order_lines ol WHERE ol.order_id = o.id
-        ), '[]'::jsonb)
-    )
-    FROM orders o
-    WHERE o.customer_id = p_customer_id
-    ORDER BY o.created_at DESC, o.id DESC;
-END;
-$$;
-
+-- tieto:begin order_repository_save_v1
 -- OrderRepository.save(Order order) -> void
 CREATE OR REPLACE FUNCTION order_repository_save_v1(p_order JSONB)
 RETURNS VOID
@@ -92,7 +97,9 @@ BEGIN
     END IF;
 END;
 $$;
+-- tieto:end order_repository_save_v1
 
+-- tieto:begin order_repository_update_status_v1
 -- OrderRepository.updateStatus(Long id, OrderStatus status) -> void
 CREATE OR REPLACE FUNCTION order_repository_update_status_v1(p_id BIGINT, p_status TEXT)
 RETURNS VOID
@@ -107,3 +114,4 @@ BEGIN
     END IF;
 END;
 $$;
+-- tieto:end order_repository_update_status_v1

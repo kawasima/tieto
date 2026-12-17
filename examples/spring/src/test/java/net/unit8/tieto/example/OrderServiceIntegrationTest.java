@@ -95,15 +95,30 @@ class OrderServiceIntegrationTest {
     }
 
     @Test
-    void updateStatusIsReflectedOnRead() {
-        orderService.updateStatus(2L, "SHIPPED");
-        assertThat(orderService.findById(2L).orElseThrow().status()).isEqualTo(OrderStatus.SHIPPED);
+    void updateStatusChangesOnlyTheGivenOrder() {
+        orderService.updateStatus(2L, "DELIVERED");
+        assertThat(orderService.findById(2L).orElseThrow().status()).isEqualTo(OrderStatus.DELIVERED);
+        // An UPDATE missing its WHERE clause would pass the check above; the others must be untouched.
+        assertThat(orderService.findById(1L).orElseThrow().status()).isEqualTo(OrderStatus.CONFIRMED);
+        assertThat(orderService.findById(3L).orElseThrow().status()).isEqualTo(OrderStatus.SHIPPED);
+        assertThat(orderService.findById(4L).orElseThrow().status()).isEqualTo(OrderStatus.SHIPPED);
+        assertThat(orderService.findById(5L).orElseThrow().status()).isEqualTo(OrderStatus.CONFIRMED);
     }
 
     @Test
     void findByCustomerIdReturnsAllOrdersNewestFirst() {
-        // CUST-001 has two seeded orders; they must come back created_at DESC (id 2 before id 1).
-        assertThat(orderService.findByCustomerId("CUST-001")).extracting(Order::id).containsExactly(2L, 1L);
+        // created_at DESC is 2, 1, 4 — unlike id ASC (1, 2, 4), id DESC (4, 2, 1) and created_at ASC
+        // (4, 1, 2), so ordering by the wrong key or not at all fails.
+        assertThat(orderService.findByCustomerId("CUST-001")).extracting(Order::id)
+                .containsExactly(2L, 1L, 4L);
+    }
+
+    @Test
+    void findByIdReturnsAnOrderWithNoLinesWithAnEmptyLineList() {
+        // Order 4 has no lines: an INNER JOIN to order_lines would lose the order entirely.
+        Order order = orderService.findById(4L).orElseThrow();
+        assertThat(order.status()).isEqualTo(OrderStatus.SHIPPED);
+        assertThat(order.lines()).isEmpty();
     }
 
     @Test
