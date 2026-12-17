@@ -41,8 +41,7 @@ tieto-generator/target/tieto generate \
   --db-url jdbc:postgresql://localhost:5432/tieto_example \
   --db-user tieto --db-password tieto \
   --ai-provider claude-cli --yes
-mvn exec:java -pl examples/vanilla
-cd examples/vanilla && docker compose down && cd ../..
+cd examples/vanilla && mvn exec:java && docker compose down && cd ../..
 
 # Spring Boot
 cd examples/spring && docker compose up -d && cd ../..
