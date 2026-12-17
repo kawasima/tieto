@@ -31,7 +31,7 @@
 
         <!-- Test: drive the repository through the real tieto proxy against a PostgreSQL
              container loaded with schema + functions + seed. These tests are the gate that
-             accepts the committed 03_functions.sql. -->
+             accepts the committed order_repository.sql. -->
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>

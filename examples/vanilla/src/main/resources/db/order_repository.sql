@@ -4,7 +4,7 @@
 -- interface Javadoc + the schema, then reviewed and committed. Here they are hand-written
 -- to keep the example self-contained (docker compose loads this file at init). Either way,
 -- the Repository tests in src/test are the gate: the generated/committed SQL is accepted
--- only if those tests pass. See OrderRepositoryTest.
+-- only if those tests pass. See OrderRepositoryIntegrationTest.
 
 -- OrderRepository.findById(Long id) -> Optional<Order>
 CREATE OR REPLACE FUNCTION order_repository_find_by_id_v1(p_id BIGINT)
