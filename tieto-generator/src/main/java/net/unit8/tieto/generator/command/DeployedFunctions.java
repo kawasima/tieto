@@ -8,7 +8,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.regex.Pattern;
 
 /**
  * Looks up whether a generated function already exists, for the
@@ -74,19 +73,5 @@ final class DeployedFunctions {
             throw new GeneratorException(
                     "Failed to list deployed functions with prefix " + prefix + ": " + e.getMessage(), e);
         }
-    }
-
-    /**
-     * Whether {@code sql} actually declares {@code CREATE [OR REPLACE] FUNCTION <name>},
-     * rather than merely mentioning the name (e.g. in a comment, as a prefix of a longer
-     * function name, or inside a function body / EXECUTE string). The match is anchored
-     * to the start of a line, so a {@code CREATE FUNCTION} embedded mid-line (in a comment
-     * or a quoted string) is not counted.
-     */
-    static boolean declaredInFile(String sql, String functionName) {
-        Pattern declaration = Pattern.compile(
-                "(?im)^\\s*CREATE\\s+(OR\\s+REPLACE\\s+)?FUNCTION\\s+\"?"
-                        + Pattern.quote(functionName) + "\"?\\b");
-        return declaration.matcher(sql).find();
     }
 }

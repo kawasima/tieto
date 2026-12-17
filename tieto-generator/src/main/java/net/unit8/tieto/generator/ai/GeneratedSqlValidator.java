@@ -46,6 +46,25 @@ public final class GeneratedSqlValidator {
      *         define the expected function
      */
     public void validate(String sql, String expectedFunctionName, boolean allowSpecHelper) {
+        validate(sql, expectedFunctionName, allowSpecHelper, false);
+    }
+
+    /**
+     * Validates one block of the committed SQL file with the same allowlist as {@link #validate},
+     * additionally accepting tieto's ownership marker — a plain
+     * {@code COMMENT ON FUNCTION <allowed name> IS '<literal>'} — which {@code generate} appends to
+     * every function it writes. Anything else a reviewer added to the block (a {@code GRANT}, a
+     * {@code SECURITY DEFINER}, a second function) is rejected exactly as it would be from the AI.
+     */
+    public void validateCommitted(String sql, String expectedFunctionName, boolean allowSpecHelper) {
+        validate(sql, expectedFunctionName, allowSpecHelper, true);
+    }
+
+    private static final Pattern OWNERSHIP_COMMENT = Pattern.compile(
+            "(?is)\\s*COMMENT\\s+ON\\s+FUNCTION\\s+(?:\"([^\"]+)\"|([A-Za-z_]\\w*))\\s+IS\\s+'(?:[^']|'')*'\\s*");
+
+    private void validate(String sql, String expectedFunctionName, boolean allowSpecHelper,
+                          boolean allowOwnershipComments) {
         Set<String> allowed = new LinkedHashSet<>();
         allowed.add(expectedFunctionName);
         if (allowSpecHelper) {
@@ -61,6 +80,19 @@ public final class GeneratedSqlValidator {
 
         boolean definedExpected = false;
         for (String statement : statements) {
+            if (allowOwnershipComments) {
+                Matcher comment = OWNERSHIP_COMMENT.matcher(statement);
+                if (comment.matches()) {
+                    String commented = comment.group(1) != null
+                            ? comment.group(1) : comment.group(2).toLowerCase(java.util.Locale.ROOT);
+                    if (!allowed.contains(commented)) {
+                        throw new GeneratorException("SQL for " + expectedFunctionName
+                                + " comments on an unexpected function '" + commented
+                                + "'; expected one of " + allowed);
+                    }
+                    continue;
+                }
+            }
             Matcher head = CREATE_FUNCTION_HEAD.matcher(statement);
             if (!head.lookingAt()) {
                 throw new GeneratorException(

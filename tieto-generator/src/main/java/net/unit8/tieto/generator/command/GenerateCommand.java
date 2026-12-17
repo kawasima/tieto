@@ -9,22 +9,16 @@ import net.unit8.tieto.generator.parser.FunctionNaming;
 import net.unit8.tieto.generator.parser.GeneratorException;
 import net.unit8.tieto.generator.output.DirectDeployer;
 import net.unit8.tieto.generator.output.OwnershipMarker;
-import net.unit8.tieto.generator.output.ReadSmokeVerifier;
-import net.unit8.tieto.generator.output.RepositoryTestGenerator;
-import net.unit8.tieto.generator.output.SignatureVerifier;
-import net.unit8.tieto.generator.output.SpecInjectionProbe;
-import net.unit8.tieto.generator.output.SqlFileWriter;
+import net.unit8.tieto.generator.output.SqlFunctionFile;
 import net.unit8.tieto.generator.parser.MethodSpec;
-import net.unit8.tieto.generator.parser.ParameterSpec;
 import net.unit8.tieto.generator.parser.RepositoryParser;
 import net.unit8.tieto.generator.parser.RepositorySpec;
-import net.unit8.tieto.generator.parser.TypeDef;
 import net.unit8.tieto.generator.schema.SchemaReader;
 import net.unit8.tieto.generator.schema.TableInfo;
 import picocli.CommandLine.Command;
+import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Option;
 
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -98,18 +92,8 @@ public class GenerateCommand implements Callable<Integer> {
                     + " providers, with exponential backoff. Default: ${DEFAULT-VALUE}")
     private int aiMaxRetries;
 
-    @Option(names = "--output-dir", defaultValue = "sql/",
-            description = "Output directory for the generated SQL file, named <repository>.sql"
-                    + " (e.g. order_repository.sql). Ignored when --output-file is given."
-                    + " Default: ${DEFAULT-VALUE}")
-    private Path outputDir;
-
-    @Option(names = "--output-file",
-            description = "The committed SQL file itself, when it is not <output-dir>/<repository>.sql"
-                    + " (e.g. a Flyway repeatable migration src/main/resources/db/migration/"
-                    + "R__order_repository_functions.sql). Every run reads, merges into and tests"
-                    + " this one file.")
-    private Path outputFile;
+    @Mixin
+    private SqlArtifactOptions artifact = new SqlArtifactOptions();
 
     @Option(names = "--output-mode",
             description = "Output mode: 'file' (write SQL for review — the default) or 'deploy'"
@@ -125,55 +109,19 @@ public class GenerateCommand implements Callable<Integer> {
 
     @Option(names = "--force",
             description = "Regenerate every current function version even if it already exists."
-                    + " It only selects which functions are regenerated: other blocks in the SQL file"
-                    + " (e.g. a superseded _v1) are kept, and the emitted test source is never"
-                    + " overwritten. A legacy SQL file without tieto markers is rewritten in the"
-                    + " delimited format.")
+                    + " It only selects which functions are regenerated: every other block in the SQL"
+                    + " file (e.g. a superseded _v1) is kept.")
     private boolean force;
 
     @Option(names = "--verify", negatable = true, defaultValue = "true",
-            description = "In file mode, verify the generated SQL against the database before writing"
-                    + " it: CREATE each function and run the signature/read-smoke/injection checks"
-                    + " inside a transaction that is always rolled back, and refuse to write if any"
-                    + " fails (so committed SQL is at least structurally valid and runnable). On by"
-                    + " default; --no-verify skips it. Needs a dev/CI database with CREATE FUNCTION"
-                    + " rights; the database is left unchanged. Deploy mode always verifies.")
+            description = "In file mode, verify the whole SQL file as it will be written — the"
+                    + " functions generated now merged with those already in it — before writing:"
+                    + " CREATE each function and run the signature/read-smoke/injection checks inside"
+                    + " a transaction that is always rolled back, and refuse to write if any fails."
+                    + " On by default; --no-verify skips it. Needs a dev/CI database with CREATE"
+                    + " FUNCTION rights; the database is left unchanged. Deploy mode always verifies."
+                    + " To re-check the file after a hand edit, run `tieto verify`.")
     private boolean verify;
-
-    @Option(names = "--emit-test",
-            description = "Also scaffold a domain-level JUnit test for the repository (runs it"
-                    + " through the tieto-core proxy against Testcontainers). In file mode the test"
-                    + " loads the committed SQL file itself. Written only if it does not exist yet:"
-                    + " once created it is yours and is never overwritten.")
-    private boolean emitTest;
-
-    @Option(names = "--test-output-dir",
-            description = "Directory for the generated test source. Default: the --source-dir with"
-                    + " src/main/java replaced by src/test/java.")
-    private Path testOutputDir;
-
-    @Option(names = "--test-resources-dir",
-            description = "Deploy mode only: directory for the snapshot of the deployed functions"
-                    + " the test loads (file mode tests the committed SQL file instead). Default: the"
-                    + " --source-dir with src/main/java replaced by src/test/resources.")
-    private Path testResourcesDir;
-
-    @Option(names = "--schema-sql", defaultValue = "db/01_schema.sql",
-            description = "Classpath resource holding the table DDL, loaded by the generated test."
-                    + " Default: ${DEFAULT-VALUE}")
-    private String schemaSql;
-
-    static final String DEFAULT_SEED_SQL = "db/02_testdata.sql";
-
-    @Option(names = "--seed-sql",
-            description = "Classpath resource holding seed data, loaded by the generated test."
-                    + " Default: " + DEFAULT_SEED_SQL)
-    private String seedSql;
-
-    @Option(names = "--no-seed",
-            description = "The generated test loads no seed data (e.g. every test inserts what it"
-                    + " reads). Cannot be combined with --seed-sql.")
-    private boolean noSeed;
 
     /**
      * Resolves the effective output mode: an explicit {@code --output-mode} value is honoured as
@@ -201,11 +149,6 @@ public class GenerateCommand implements Callable<Integer> {
         if (!"deploy".equals(outputMode) && !"file".equals(outputMode)) {
             System.err.println("Unknown --output-mode '" + outputMode
                     + "'. Use 'file' (default) or 'deploy'.");
-            return 2;
-        }
-
-        if (noSeed && seedSql != null) {
-            System.err.println("--no-seed and --seed-sql contradict each other; pass one of them.");
             return 2;
         }
 
@@ -250,6 +193,29 @@ public class GenerateCommand implements Callable<Integer> {
         // the same PostgreSQL function name (overloads at the same version).
         FunctionNaming.checkNoCollisions(repoSpec);
 
+        // A test setup from an earlier version would keep passing against a stale copy of the
+        // functions whatever is generated now, so it is migrated before anything runs.
+        ModuleLayout layout = new ModuleLayout(sourceDir);
+        java.util.Optional<String> stale = layout.staleFixtureProblem(repoSpec.simpleName());
+        if (stale.isPresent()) {
+            System.err.println(stale.get());
+            return 2;
+        }
+
+        // File mode reads the committed SQL file first: it decides what already exists, and a file
+        // the generator cannot fully account for is refused now — before any AI call — never
+        // rewritten. The provenance header is set below, once the AI provider is known.
+        Path sqlFile = artifact.sqlFile(repoSpec.simpleName());
+        SqlFunctionFile committed = null;
+        if ("file".equals(outputMode)) {
+            try {
+                committed = SqlFunctionFile.load(sqlFile, repoSpec.simpleName(), "");
+            } catch (GeneratorException e) {
+                System.err.println(e.getMessage());
+                return 2;
+            }
+        }
+
         // 2. Read DB schema
         List<TableInfo> schema;
         try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
@@ -264,11 +230,12 @@ public class GenerateCommand implements Callable<Integer> {
 
         List<GeneratedFunction> functions = new ArrayList<>();
         List<MethodSpec> generatedMethods = new ArrayList<>();
-        List<MethodSpec> deployedSpecMethods = new ArrayList<>();
         for (MethodSpec method : repoSpec.methods()) {
             String versionedName = FunctionNaming.functionName(repoSpec, method);
 
-            if (!force && functionExists(versionedName, repoSpec.simpleName())) {
+            boolean exists = committed != null ? committed.has(versionedName)
+                    : functionExistsInDb(versionedName);
+            if (!force && exists) {
                 System.out.println("Skipping " + versionedName + " (already exists)");
                 continue;
             }
@@ -284,249 +251,54 @@ public class GenerateCommand implements Callable<Integer> {
             // tell this function apart from a hand-written one that happens to match the naming shape.
             functions.add(withOwnershipMarker(generated, repoSpec, method, versionedName));
             generatedMethods.add(method);
-            if (hasSpecParameter(method)) {
-                deployedSpecMethods.add(method);
-            }
             System.out.println("  -> " + generated.functionName());
         }
 
-        if (functions.isEmpty() && !emitTest) {
+        if (functions.isEmpty()) {
             System.out.println("No functions to generate (all versions up to date)");
+            if (committed != null && Files.exists(sqlFile)) {
+                layout.refreshPointer(repoSpec.simpleName(), sqlFile);
+            }
             return 0;
         }
 
         // 4. Output
-        if (functions.isEmpty()) {
-            System.out.println("No new functions to generate; emitting the test only.");
-        } else if ("deploy".equals(outputMode)) {
+        if ("deploy".equals(outputMode)) {
             // Deploy and verify every function in one transaction: commit only if each
             // function's signature matches its method, each read smoke-runs without a SQL
             // error, and each spec probe proves leaf values are bound, not concatenated.
             List<DirectDeployer.DeployVerification> verifications =
-                    buildVerifications(repoSpec, generatedMethods, deployedSpecMethods);
+                    ArtifactVerifier.verificationsFor(repoSpec, generatedMethods);
             try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
                 new DirectDeployer().deploy(conn, functions, verifications);
             }
             System.out.println("Deployed " + functions.size() + " functions to database");
-        } else {
-            // File mode. Before writing SQL that is meant to be reviewed and committed, verify it
-            // against the database (unless --no-verify): apply the functions and run the same
-            // structural checks as a deploy inside a transaction that is always rolled back, so the
-            // DB is unchanged. Refuse to write if verification fails — do not commit unverified SQL.
-            if (verify) {
-                List<DirectDeployer.DeployVerification> verifications =
-                        buildVerifications(repoSpec, generatedMethods, deployedSpecMethods);
-                try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
-                    new DirectDeployer().verifyOnly(conn, functions, verifications);
-                } catch (GeneratorException e) {
-                    System.err.println("Refusing to write SQL: verification failed — " + e.getMessage()
-                            + "\nFix the interface/schema and regenerate, or re-run with --no-verify"
-                            + " to skip verification (not recommended for SQL you intend to commit).");
-                    return 2;
-                }
-                System.out.println("Verified " + functions.size()
-                        + " function(s) against the database (rolled back; no changes made)");
+            return 0;
+        }
+
+        // File mode: merge into the committed file, then verify the file as it will be written —
+        // not just this run's functions — so what is verified is what is committed.
+        if (!Files.exists(sqlFile)) {
+            committed = SqlFunctionFile.load(sqlFile, repoSpec.simpleName(), ai.provenance());
+        }
+        committed.putAll(functions);
+        if (verify) {
+            try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
+                ArtifactVerifier.verify(conn, repoSpec, committed);
+            } catch (GeneratorException e) {
+                System.err.println("Refusing to write SQL: verification failed — " + e.getMessage()
+                        + "\nFix the interface/schema and regenerate, or re-run with --no-verify"
+                        + " to skip verification (not recommended for SQL you intend to commit).");
+                return 2;
             }
-            Path sqlFile = sqlFile(repoSpec.simpleName());
-            new SqlFileWriter().write(sqlFile, repoSpec.simpleName(), functions, force, ai.provenance());
-            System.out.println("Wrote " + sqlFile);
+            System.out.println("Verified " + committed.blocks().size()
+                    + " function block(s) of " + sqlFile
+                    + " against the database (rolled back; no changes made)");
         }
-
-        if (emitTest) {
-            emitRoundTripTest(repoSpec);
-        }
-
+        committed.save(sqlFile);
+        System.out.println("Wrote " + sqlFile);
+        layout.refreshPointer(repoSpec.simpleName(), sqlFile);
         return 0;
-    }
-
-    /**
-     * Scaffolds the domain-level test for the repository.
-     *
-     * <p>The test is an acceptance gate, so it must load the very SQL that ships. In file mode that is
-     * the committed SQL file itself — referenced by path, never copied — so a partial regeneration, a
-     * run that generated nothing, or a reviewer's hand edit to the file is all reflected in what the
-     * test runs. Deploy mode has no committed file; there the test loads a snapshot of the functions
-     * as deployed, refreshed on every run.</p>
-     *
-     * <p>The test source belongs to the developer once it exists: it is never overwritten, whatever
-     * the flags. To re-scaffold, delete it.</p>
-     */
-    void emitRoundTripTest(RepositorySpec repoSpec) throws IOException {
-        Path functionsFile;
-        if ("deploy".equals(outputMode)) {
-            Path resourcesDir = testResourcesDir != null ? testResourcesDir
-                    : deriveTestDir("resources");
-            functionsFile = resourcesDir.resolve("tieto")
-                    .resolve(FunctionNaming.camelToSnake(repoSpec.simpleName()) + "_functions.sql");
-            Files.createDirectories(functionsFile.toAbsolutePath().getParent());
-            Files.writeString(functionsFile, fetchDeployedFunctionsSql(repoSpec));
-            System.out.println("Wrote snapshot of the deployed functions " + functionsFile);
-        } else {
-            functionsFile = sqlFile(repoSpec.simpleName());
-            if (!Files.exists(functionsFile)) {
-                System.err.println("Warning: " + functionsFile + " does not exist yet; the test loads"
-                        + " it, so generate the functions before running the test.");
-            }
-        }
-
-        String packageName = packageOf(repoSpec.fullyQualifiedName());
-        Path sourceDirForTest = testOutputDir != null ? testOutputDir : deriveTestDir("java");
-        Path testFile = sourceDirForTest
-                .resolve(packageName.replace('.', '/'))
-                .resolve(repoSpec.simpleName() + "RoundTripTest.java");
-        if (Files.exists(testFile)) {
-            System.out.println("Leaving " + testFile + " untouched (it already exists and is yours;"
-                    + " delete it to re-scaffold)");
-            return;
-        }
-
-        RepositoryTestGenerator.Options options = new RepositoryTestGenerator.Options(
-                packageName, repoSpec.simpleName(), moduleRelative(functionsFile), schemaSql,
-                effectiveSeedSql());
-        String source = new RepositoryTestGenerator().generate(repoSpec.methods(), options);
-        Files.createDirectories(testFile.toAbsolutePath().getParent());
-        Files.writeString(testFile, source);
-        System.out.println("Wrote test scaffold " + testFile);
-    }
-
-    /** The seed resource the generated test loads, or {@code null} under {@code --no-seed}. */
-    String effectiveSeedSql() {
-        if (noSeed) {
-            return null;
-        }
-        return seedSql != null ? seedSql : DEFAULT_SEED_SQL;
-    }
-
-    /**
-     * The committed SQL file for a repository: {@code --output-file} when given, else
-     * {@code <output-dir>/<repository>.sql}. It is the single identity of the generated SQL — the
-     * skip check reads it, the writer merges into it, and the emitted test loads it.
-     */
-    Path sqlFile(String repositorySimpleName) {
-        if (outputFile != null) {
-            return outputFile;
-        }
-        return outputDir.resolve(FunctionNaming.camelToSnake(repositorySimpleName) + ".sql");
-    }
-
-    /**
-     * {@code file} as a path relative to the module root — the directory holding {@code src/main/java}
-     * in {@code --source-dir}, which is the working directory Maven, Gradle and IDEs run tests in —
-     * with forward slashes so the generated test is portable. Without a {@code src/main/java} segment
-     * the module root is unknown and the current directory is assumed.
-     */
-    String moduleRelative(Path file) {
-        Path root = moduleRoot().orElse(Path.of("")).toAbsolutePath().normalize();
-        Path rel = root.relativize(file.toAbsolutePath().normalize());
-        return rel.toString().replace('\\', '/');
-    }
-
-    private java.util.Optional<Path> moduleRoot() {
-        Path src = sourceDir.normalize();
-        int i = mainJavaSegment(src);
-        if (i < 0) {
-            return java.util.Optional.empty();
-        }
-        if (i == 0) {
-            Path root = src.getRoot();
-            return java.util.Optional.of(root != null ? root : Path.of(""));
-        }
-        Path prefix = src.subpath(0, i);
-        Path root = src.getRoot();
-        return java.util.Optional.of(root != null ? root.resolve(prefix) : prefix);
-    }
-
-    /** Index of the first {@code src/main/java} segment run in {@code path}, or -1. */
-    private static int mainJavaSegment(Path path) {
-        int n = path.getNameCount();
-        for (int i = 0; i + 3 <= n; i++) {
-            if (path.getName(i).toString().equals("src")
-                    && path.getName(i + 1).toString().equals("main")
-                    && path.getName(i + 2).toString().equals("java")) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    /**
-     * Derives a test directory from {@code --source-dir} by replacing the
-     * {@code src/main/java} path segments with {@code src/test/<leaf>}. Matching is
-     * on whole path segments (so a directory like {@code javadoc} is not mistaken
-     * for {@code java}), and only the first occurrence is rewritten. Falls back to
-     * the source dir itself (with a warning) when that segment sequence is absent.
-     */
-    private Path deriveTestDir(String leaf) {
-        Path src = sourceDir.normalize();
-        int n = src.getNameCount();
-        int i = mainJavaSegment(src);
-        if (i >= 0) {
-            Path rebuilt = Path.of("src", "test", leaf);
-            if (i > 0) {
-                rebuilt = src.subpath(0, i).resolve(rebuilt);
-            }
-            if (i + 3 < n) {
-                rebuilt = rebuilt.resolve(src.subpath(i + 3, n));
-            }
-            Path root = src.getRoot();
-            return root != null ? root.resolve(rebuilt) : rebuilt;
-        }
-        System.err.println("Could not derive a test directory from --source-dir " + sourceDir
-                + " (no src/main/java segment); using it as-is. Pass --test-output-dir"
-                + " / --test-resources-dir to control the location.");
-        return sourceDir;
-    }
-
-    /**
-     * Reads the {@code CREATE OR REPLACE FUNCTION} text of every repository function
-     * (and {@code _spec_to_sql} helper) from the database via {@code pg_get_functiondef},
-     * so the deploy-mode test loads exactly what is deployed.
-     */
-    private String fetchDeployedFunctionsSql(RepositorySpec repoSpec) {
-        List<String> expected = new ArrayList<>();
-        for (MethodSpec method : repoSpec.methods()) {
-            String name = FunctionNaming.functionName(repoSpec, method);
-            expected.add(name);
-            if (hasSpecParameter(method)) {
-                expected.add(name + "_spec_to_sql");
-            }
-        }
-        java.util.Map<String, String> defs = new java.util.HashMap<>();
-        String sql = "SELECT proname, pg_get_functiondef(oid) AS def FROM pg_proc"
-                + " WHERE proname = ANY(?) AND pg_function_is_visible(oid)";
-        try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword);
-                java.sql.PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setArray(1, conn.createArrayOf("text", expected.toArray()));
-            try (java.sql.ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    defs.put(rs.getString("proname"), rs.getString("def"));
-                }
-            }
-        } catch (SQLException e) {
-            throw new GeneratorException(
-                    "Failed to read deployed function definitions for the test fixture: "
-                            + e.getMessage(), e);
-        }
-        StringBuilder out = new StringBuilder("-- Generated by tieto-generator (test fixture)\n\n");
-        for (String name : expected) {
-            String def = defs.get(name);
-            if (def == null) {
-                System.err.println("Warning: function " + name + " is not deployed; the generated"
-                        + " test will not include it. Deploy it (without --output-mode file) first.");
-                continue;
-            }
-            out.append(def);
-            if (!def.endsWith(";")) {
-                out.append(';');
-            }
-            out.append("\n\n");
-        }
-        return out.toString();
-    }
-
-    private static String packageOf(String fullyQualifiedName) {
-        int lastDot = fullyQualifiedName.lastIndexOf('.');
-        return lastDot < 0 ? "" : fullyQualifiedName.substring(0, lastDot);
     }
 
     /**
@@ -551,67 +323,6 @@ public class GenerateCommand implements Callable<Integer> {
         return at > 0 && authority.lastIndexOf(':', at) >= 0;
     }
 
-    /**
-     * Builds every deploy-time verification: a signature check for each generated
-     * function, a read smoke for each eligible read method, and an injection probe
-     * for each spec function. All run inside the deploy transaction, so any failure
-     * rolls the whole deploy back.
-     */
-    private List<DirectDeployer.DeployVerification> buildVerifications(
-            RepositorySpec repoSpec, List<MethodSpec> generatedMethods, List<MethodSpec> specMethods) {
-        SignatureVerifier signatureVerifier = new SignatureVerifier();
-        ReadSmokeVerifier smokeVerifier = new ReadSmokeVerifier();
-        List<DirectDeployer.DeployVerification> verifications = new ArrayList<>();
-        for (MethodSpec method : generatedMethods) {
-            String functionName = FunctionNaming.functionName(repoSpec, method);
-            SignatureVerifier.ExpectedSignature expected = SignatureVerifier.expectedFor(method);
-            verifications.add(conn -> signatureVerifier.verify(conn, functionName, expected));
-            if (ReadSmokeVerifier.isEligible(method)) {
-                verifications.add(conn -> smokeVerifier.verify(conn, functionName, method));
-            } else if (ReadSmokeVerifier.isReadShaped(method) && !hasSpecParameter(method)) {
-                System.out.println("  (not read-smoking " + functionName
-                        + "; a parameter is not a synthesizable simple type)");
-            }
-        }
-        // Spec functions are verified behaviorally by the injection probe instead.
-        verifications.addAll(injectionProbes(repoSpec, specMethods));
-        return verifications;
-    }
-
-    /**
-     * Builds the behavioral injection probes for each freshly deployed spec function:
-     * one per String-typed leaf field. Run inside the deploy transaction, a failing
-     * probe rolls back the deploy.
-     */
-    private List<DirectDeployer.DeployVerification> injectionProbes(
-            RepositorySpec repoSpec, List<MethodSpec> specMethods) {
-        SpecInjectionProbe probe = new SpecInjectionProbe();
-        List<DirectDeployer.DeployVerification> probes = new ArrayList<>();
-        for (MethodSpec method : specMethods) {
-            String functionName = FunctionNaming.functionName(repoSpec, method);
-            List<String> probeSpecs = SpecInjectionProbe.probeSpecsFor(specTypeOf(method));
-            if (probeSpecs.isEmpty()) {
-                System.out.println("  (no string-typed leaf to probe " + functionName
-                        + "; relying on the static contract check)");
-                continue;
-            }
-            for (String probeSpec : probeSpecs) {
-                probes.add(conn -> probe.verify(conn, functionName, probeSpec));
-            }
-        }
-        return probes;
-    }
-
-    // The same predicate as hasSpecParameter, so a method in deployedSpecMethods
-    // always has a sealed spec parameter and orElseThrow cannot fire.
-    private static TypeDef specTypeOf(MethodSpec method) {
-        return method.parameters().stream()
-                .map(ParameterSpec::typeDef)
-                .filter(t -> t != null && t.sealed())
-                .findFirst()
-                .orElseThrow();
-    }
-
     private static boolean hasSpecParameter(MethodSpec method) {
         return method.hasSpecParameter();
     }
@@ -629,14 +340,6 @@ public class GenerateCommand implements Callable<Integer> {
         return new GeneratedFunction(generated.functionName(), body + "\n\n" + marker, generated.testSql());
     }
 
-    private boolean functionExists(String functionName, String repositoryName) {
-        if ("deploy".equals(outputMode)) {
-            return functionExistsInDb(functionName);
-        } else {
-            return functionExistsInFile(functionName, repositoryName);
-        }
-    }
-
     private boolean functionExistsInDb(String functionName) {
         try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
             return DeployedFunctions.existsInDatabase(conn, functionName);
@@ -644,20 +347,6 @@ public class GenerateCommand implements Callable<Integer> {
             throw new GeneratorException(
                     "Failed to connect to check whether function " + functionName
                             + " already exists: " + e.getMessage(), e);
-        }
-    }
-
-    private boolean functionExistsInFile(String functionName, String repositoryName) {
-        Path file = sqlFile(repositoryName);
-        if (!Files.exists(file)) {
-            return false;
-        }
-        try {
-            return DeployedFunctions.declaredInFile(Files.readString(file), functionName);
-        } catch (IOException e) {
-            throw new GeneratorException(
-                    "Failed to read " + file + " to check for an existing function: "
-                            + e.getMessage(), e);
         }
     }
 

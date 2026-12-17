@@ -29,7 +29,7 @@ class RepositoryTestGeneratorTest {
     private String generate(List<MethodSpec> methods) {
         RepositoryTestGenerator.Options options = new RepositoryTestGenerator.Options(
                 "com.example.domain", "OrderRepository",
-                "src/main/resources/db/order_repository.sql", "db/01_schema.sql", "db/02_testdata.sql");
+                ".tieto/order_repository.properties", "functions.file", "db/01_schema.sql", "db/02_testdata.sql");
         return new RepositoryTestGenerator().generate(methods, options);
     }
 
@@ -37,17 +37,25 @@ class RepositoryTestGeneratorTest {
     void emitsPackageClassAndBootstrap() {
         String src = generate(List.of(method("findAll", "List<Order>")));
         assertThat(src).contains("package com.example.domain;");
-        assertThat(src).contains("class OrderRepositoryRoundTripTest {");
+        assertThat(src).contains("class OrderRepositoryAcceptanceTest {");
         assertThat(src).contains("@Testcontainers");
         assertThat(src).contains("new PostgreSQLContainer<>(\"postgres:16\")");
         assertThat(src).contains("TietoClient.builder(dataSource).build()");
         assertThat(src).contains(".createRepository(OrderRepository.class)");
         assertThat(src).contains("\"db/01_schema.sql\"");
         assertThat(src).contains("\"db/02_testdata.sql\"");
-        assertThat(src).contains("Path.of(\"src/main/resources/db/order_repository.sql\")");
-        assertThat(src).contains("runSql(dataSource, classpath(SEED_RESOURCE));");
-        assertThat(src).contains("runSql(dataSource, file(FUNCTIONS_FILE));");
-        assertThat(src).contains("never overwrites this file");
+        // The test names only the generator-owned pointer, never the SQL file's location.
+        assertThat(src).contains("Path.of(\".tieto/order_repository.properties\")");
+        assertThat(src).contains("pointer.getProperty(\"functions.file\")");
+        assertThat(src).doesNotContain("order_repository.sql");
+        // Every test starts from a freshly built database: schema, seed, committed functions.
+        assertThat(src).contains("@BeforeEach");
+        assertThat(src).contains("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+        assertThat(src.indexOf("classpath(SCHEMA_RESOURCE)"))
+                .isLessThan(src.indexOf("classpath(SEED_RESOURCE)"));
+        assertThat(src.indexOf("classpath(SEED_RESOURCE)"))
+                .isLessThan(src.indexOf("committedFunctions()"));
+        assertThat(src).contains("never overwrites it");
         assertThatCode(() -> StaticJavaParser.parse(src)).doesNotThrowAnyException();
     }
 
@@ -55,11 +63,11 @@ class RepositoryTestGeneratorTest {
     void withoutASeedNoSeedIsLoaded() {
         RepositoryTestGenerator.Options options = new RepositoryTestGenerator.Options(
                 "com.example.domain", "OrderRepository",
-                "sql/order_repository.sql", "db/01_schema.sql", null);
+                ".tieto/order_repository.properties", "functions.file", "db/01_schema.sql", null);
         String src = new RepositoryTestGenerator().generate(
                 List.of(method("findAll", "List<Order>")), options);
         assertThat(src).doesNotContain("SEED_RESOURCE");
-        assertThat(src).contains("runSql(dataSource, classpath(SCHEMA_RESOURCE));");
+        assertThat(src).contains("stmt.execute(classpath(SCHEMA_RESOURCE));");
         assertThatCode(() -> StaticJavaParser.parse(src)).doesNotThrowAnyException();
     }
 
@@ -155,7 +163,7 @@ class RepositoryTestGeneratorTest {
     void defaultPackageEmitsNoPackageStatement() {
         RepositoryTestGenerator.Options options = new RepositoryTestGenerator.Options(
                 "", "OrderRepository",
-                "src/main/resources/db/order_repository.sql", "db/01_schema.sql", "db/02_testdata.sql");
+                ".tieto/order_repository.properties", "functions.file", "db/01_schema.sql", "db/02_testdata.sql");
         String src = new RepositoryTestGenerator().generate(
                 List.of(method("findAll", "List<Order>")), options);
         assertThat(src).doesNotContain("package ;");
