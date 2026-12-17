@@ -35,14 +35,16 @@ public final class RepositoryTestGenerator {
      *
      * @param packageName        the Repository's package (the test's package)
      * @param repositorySimpleName the Repository interface simple name
-     * @param functionsResource  classpath resource holding the generated functions SQL
+     * @param functionsFile      path of the functions SQL the test loads, relative to the module
+     *                           root (the test's working directory). In file mode this is the
+     *                           committed SQL file itself, so the test accepts exactly what ships.
      * @param schemaResource     classpath resource holding the table DDL
-     * @param seedResource       classpath resource holding seed data
+     * @param seedResource       classpath resource holding seed data, or {@code null} to load none
      */
     public record Options(
             String packageName,
             String repositorySimpleName,
-            String functionsResource,
+            String functionsFile,
             String schemaResource,
             String seedResource) {}
 
@@ -108,6 +110,8 @@ public final class RepositoryTestGenerator {
                 import java.io.IOException;
                 import java.io.InputStream;
                 import java.nio.charset.StandardCharsets;
+                import java.nio.file.Files;
+                import java.nio.file.Path;
                 import java.sql.Connection;
                 import java.sql.SQLException;
                 import java.sql.Statement;
@@ -133,10 +137,12 @@ public final class RepositoryTestGenerator {
                  * org.assertj:assertj-core, org.testcontainers:postgresql and
                  * org.testcontainers:junit-jupiter.</p>
                  *
-                 * <p>Edit the @Disabled tests: build a valid aggregate (foreign-key columns
-                 * must reference existing rows) and enable them. Strengthen the smoke tests
-                 * to assert against your seed data. This file is a starting point, not a
-                 * finished suite, and is not overwritten on regeneration unless --force.</p>
+                 * <p>This is a scaffold for tests you own. It loads the functions from
+                 * the SQL file you commit, so the assertions you write here accept or reject
+                 * exactly what ships. Edit the @Disabled tests: build a valid aggregate
+                 * (foreign-key columns must reference existing rows) and enable them.
+                 * Strengthen the smoke tests to assert against your seed data. tieto-generator
+                 * never overwrites this file once it exists.</p>
                  */
                 """.formatted(repo));
         sb.append("@Testcontainers\n");
@@ -147,24 +153,31 @@ public final class RepositoryTestGenerator {
 
                 """);
         sb.append("    static ").append(repo).append(" repository;\n\n");
-        sb.append("""
-                    @BeforeAll
-                    static void setUp() throws Exception {
-                        DataSource dataSource = dataSource();
-                        runSql(dataSource, SCHEMA_RESOURCE);
-                        runSql(dataSource, SEED_RESOURCE);
-                        runSql(dataSource, FUNCTIONS_RESOURCE);
-                        repository = TietoClient.builder(dataSource).build()
-                                .createRepository(%1$s.class);
-                    }
+        sb.append("    @BeforeAll\n");
+        sb.append("    static void setUp() throws Exception {\n");
+        sb.append("        DataSource dataSource = dataSource();\n");
+        sb.append("        runSql(dataSource, classpath(SCHEMA_RESOURCE));\n");
+        if (options.seedResource() != null) {
+            sb.append("        runSql(dataSource, classpath(SEED_RESOURCE));\n");
+        }
+        sb.append("        runSql(dataSource, file(FUNCTIONS_FILE));\n");
+        sb.append("        repository = TietoClient.builder(dataSource).build()\n");
+        sb.append("                .createRepository(").append(repo).append(".class);\n");
+        sb.append("    }\n\n");
+        sb.append("    private static final String SCHEMA_RESOURCE = ")
+                .append(javaString(options.schemaResource())).append(";\n");
+        if (options.seedResource() != null) {
+            sb.append("    private static final String SEED_RESOURCE = ")
+                    .append(javaString(options.seedResource())).append(";\n");
+        }
+        sb.append("    // The committed functions SQL, relative to the module root (the test's working directory).\n");
+        sb.append("    private static final Path FUNCTIONS_FILE = Path.of(")
+                .append(javaString(options.functionsFile())).append(");\n\n");
+    }
 
-                """.formatted(repo));
-        sb.append("    private static final String SCHEMA_RESOURCE = \"")
-                .append(options.schemaResource()).append("\";\n");
-        sb.append("    private static final String SEED_RESOURCE = \"")
-                .append(options.seedResource()).append("\";\n");
-        sb.append("    private static final String FUNCTIONS_RESOURCE = \"")
-                .append(options.functionsResource()).append("\";\n\n");
+    /** A Java string literal for a path/resource name (backslash and quote escaped). */
+    private static String javaString(String value) {
+        return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 
     private void appendTest(StringBuilder sb, MethodSpec method, List<MethodSpec> all,
@@ -271,20 +284,29 @@ public final class RepositoryTestGenerator {
                         return ds;
                     }
 
-                    private static void runSql(DataSource dataSource, String resource)
-                            throws SQLException, IOException {
-                        String sql;
+                    private static void runSql(DataSource dataSource, String sql) throws SQLException {
+                        try (Connection conn = dataSource.getConnection();
+                                Statement stmt = conn.createStatement()) {
+                            stmt.execute(sql);
+                        }
+                    }
+
+                    private static String classpath(String resource) throws IOException {
                         try (InputStream in =
                                 %1$sRoundTripTest.class.getClassLoader().getResourceAsStream(resource)) {
                             if (in == null) {
                                 throw new IOException("SQL resource not found on the classpath: " + resource);
                             }
-                            sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
                         }
-                        try (Connection conn = dataSource.getConnection();
-                                Statement stmt = conn.createStatement()) {
-                            stmt.execute(sql);
+                    }
+
+                    private static String file(Path path) throws IOException {
+                        if (!Files.exists(path)) {
+                            throw new IOException("Functions SQL not found: " + path.toAbsolutePath()
+                                    + " (the path is relative to the module root; run the test from there)");
                         }
+                        return Files.readString(path, StandardCharsets.UTF_8);
                     }
                 """.formatted(options.repositorySimpleName()));
     }

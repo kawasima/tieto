@@ -1,7 +1,6 @@
 package net.unit8.tieto.generator.output;
 
 import net.unit8.tieto.generator.ai.GeneratedFunction;
-import net.unit8.tieto.generator.parser.FunctionNaming;
 import net.unit8.tieto.generator.parser.GeneratorException;
 
 import java.io.IOException;
@@ -11,44 +10,52 @@ import java.nio.file.StandardOpenOption;
 import java.util.List;
 
 /**
- * Writes generated SQL functions to one {@code <repository>.sql} file, one tieto-delimited block
+ * Writes generated SQL functions to the repository's committed SQL file, one tieto-delimited block
  * per function (see {@link SqlFunctionFile}).
  */
 public final class SqlFileWriter {
 
     /**
-     * Writes the generated functions to {@code <repository>.sql} in the output directory.
+     * Writes the generated functions into the committed SQL file.
      *
-     * <p>A fresh file (or {@code replaceExisting}) is written from scratch. Otherwise the new
-     * functions are <em>merged</em> into the existing file: each regenerated function replaces only
-     * its own {@code tieto:begin/end} block, functions not regenerated this run are preserved, and
-     * blocks are re-emitted in a stable name-sorted order — so a partial regeneration yields a diff
-     * limited to the changed function(s). A file with no tieto markers (written before the
-     * delimiters existed, or hand-authored) cannot be merged safely, so its functions are appended
-     * with a warning; re-run with {@code --force} to rewrite it in the delimited format.</p>
+     * <p>An absent file is written fresh. An existing tieto-delimited file is always <em>merged</em>:
+     * each regenerated function replaces only its own {@code tieto:begin/end} block, every other block
+     * is preserved, and blocks are re-emitted in a stable name-sorted order — so a partial regeneration
+     * yields a diff limited to the changed function(s). This holds under {@code --force} too:
+     * {@code --force} decides <em>which functions are regenerated</em>, never what happens to the rest
+     * of the file, so a superseded {@code …_v1} kept for a rolling deploy survives a forced
+     * regeneration of {@code …_v2}.</p>
      *
-     * @param outputDir the output directory
-     * @param repositoryName the repository name (used for file naming)
+     * <p>A file with no tieto markers (written before the delimiters existed, or hand-authored) cannot
+     * be merged safely. By default its functions are kept and the new ones appended with a warning;
+     * with {@code rewriteLegacy} it is rewritten in the delimited format (the one-time conversion).</p>
+     *
+     * @param outputFile the committed SQL file
+     * @param repositoryName the repository name (recorded in the header)
      * @param functions the generated functions to write
-     * @param replaceExisting rewrite the whole file (true) or merge the new functions (false)
+     * @param rewriteLegacy rewrite a marker-less file in the delimited format instead of appending
      * @param provenance backend/model description recorded in the header for auditability
      */
-    public void write(Path outputDir, String repositoryName,
-                      List<GeneratedFunction> functions, boolean replaceExisting,
+    public void write(Path outputFile, String repositoryName,
+                      List<GeneratedFunction> functions, boolean rewriteLegacy,
                       String provenance) {
         try {
-            Files.createDirectories(outputDir);
-            Path outputFile = outputDir.resolve(FunctionNaming.camelToSnake(repositoryName) + ".sql");
+            Path parent = outputFile.toAbsolutePath().getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
 
-            if (replaceExisting || !Files.exists(outputFile)) {
-                SqlFunctionFile file = SqlFunctionFile.fresh(header(repositoryName, provenance));
-                file.putAll(functions);
-                Files.writeString(outputFile, file.render());
+            if (!Files.exists(outputFile)) {
+                writeFresh(outputFile, repositoryName, functions, provenance);
                 return;
             }
 
             SqlFunctionFile file = SqlFunctionFile.parse(Files.readString(outputFile));
             if (file.isLegacy()) {
+                if (rewriteLegacy) {
+                    writeFresh(outputFile, repositoryName, functions, provenance);
+                    return;
+                }
                 System.err.println("Warning: " + outputFile + " has no tieto:begin/end markers;"
                         + " appending the new functions instead of merging. Re-run with --force to"
                         + " rewrite it in the delimited format for clean diffs on future regenerations.");
@@ -60,6 +67,13 @@ public final class SqlFileWriter {
         } catch (IOException e) {
             throw new GeneratorException("Failed to write SQL file", e);
         }
+    }
+
+    private static void writeFresh(Path outputFile, String repositoryName,
+                                   List<GeneratedFunction> functions, String provenance) throws IOException {
+        SqlFunctionFile file = SqlFunctionFile.fresh(header(repositoryName, provenance));
+        file.putAll(functions);
+        Files.writeString(outputFile, file.render());
     }
 
     private static String header(String repositoryName, String provenance) {

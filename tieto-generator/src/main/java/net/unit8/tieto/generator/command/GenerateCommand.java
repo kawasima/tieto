@@ -99,8 +99,17 @@ public class GenerateCommand implements Callable<Integer> {
     private int aiMaxRetries;
 
     @Option(names = "--output-dir", defaultValue = "sql/",
-            description = "Output directory for generated SQL files")
+            description = "Output directory for the generated SQL file, named <repository>.sql"
+                    + " (e.g. order_repository.sql). Ignored when --output-file is given."
+                    + " Default: ${DEFAULT-VALUE}")
     private Path outputDir;
+
+    @Option(names = "--output-file",
+            description = "The committed SQL file itself, when it is not <output-dir>/<repository>.sql"
+                    + " (e.g. a Flyway repeatable migration src/main/resources/db/migration/"
+                    + "R__order_repository_functions.sql). Every run reads, merges into and tests"
+                    + " this one file.")
+    private Path outputFile;
 
     @Option(names = "--output-mode",
             description = "Output mode: 'file' (write SQL for review — the default) or 'deploy'"
@@ -115,7 +124,11 @@ public class GenerateCommand implements Callable<Integer> {
     private boolean confirmDeploy;
 
     @Option(names = "--force",
-            description = "Force regeneration even if the function version already exists")
+            description = "Regenerate every current function version even if it already exists."
+                    + " It only selects which functions are regenerated: other blocks in the SQL file"
+                    + " (e.g. a superseded _v1) are kept, and the emitted test source is never"
+                    + " overwritten. A legacy SQL file without tieto markers is rewritten in the"
+                    + " delimited format.")
     private boolean force;
 
     @Option(names = "--verify", negatable = true, defaultValue = "true",
@@ -128,8 +141,10 @@ public class GenerateCommand implements Callable<Integer> {
     private boolean verify;
 
     @Option(names = "--emit-test",
-            description = "Also emit a domain-level round-trip JUnit test for the repository"
-                    + " (runs it through the tieto-core proxy against Testcontainers).")
+            description = "Also scaffold a domain-level JUnit test for the repository (runs it"
+                    + " through the tieto-core proxy against Testcontainers). In file mode the test"
+                    + " loads the committed SQL file itself. Written only if it does not exist yet:"
+                    + " once created it is yours and is never overwritten.")
     private boolean emitTest;
 
     @Option(names = "--test-output-dir",
@@ -138,9 +153,9 @@ public class GenerateCommand implements Callable<Integer> {
     private Path testOutputDir;
 
     @Option(names = "--test-resources-dir",
-            description = "Directory for the generated test resources (the functions SQL the test"
-                    + " loads). Default: the --source-dir with src/main/java replaced by"
-                    + " src/test/resources.")
+            description = "Deploy mode only: directory for the snapshot of the deployed functions"
+                    + " the test loads (file mode tests the committed SQL file instead). Default: the"
+                    + " --source-dir with src/main/java replaced by src/test/resources.")
     private Path testResourcesDir;
 
     @Option(names = "--schema-sql", defaultValue = "db/01_schema.sql",
@@ -148,10 +163,17 @@ public class GenerateCommand implements Callable<Integer> {
                     + " Default: ${DEFAULT-VALUE}")
     private String schemaSql;
 
-    @Option(names = "--seed-sql", defaultValue = "db/02_testdata.sql",
+    static final String DEFAULT_SEED_SQL = "db/02_testdata.sql";
+
+    @Option(names = "--seed-sql",
             description = "Classpath resource holding seed data, loaded by the generated test."
-                    + " Default: ${DEFAULT-VALUE}")
+                    + " Default: " + DEFAULT_SEED_SQL)
     private String seedSql;
+
+    @Option(names = "--no-seed",
+            description = "The generated test loads no seed data (e.g. every test inserts what it"
+                    + " reads). Cannot be combined with --seed-sql.")
+    private boolean noSeed;
 
     /**
      * Resolves the effective output mode: an explicit {@code --output-mode} value is honoured as
@@ -179,6 +201,11 @@ public class GenerateCommand implements Callable<Integer> {
         if (!"deploy".equals(outputMode) && !"file".equals(outputMode)) {
             System.err.println("Unknown --output-mode '" + outputMode
                     + "'. Use 'file' (default) or 'deploy'.");
+            return 2;
+        }
+
+        if (noSeed && seedSql != null) {
+            System.err.println("--no-seed and --seed-sql contradict each other; pass one of them.");
             return 2;
         }
 
@@ -270,8 +297,7 @@ public class GenerateCommand implements Callable<Integer> {
 
         // 4. Output
         if (functions.isEmpty()) {
-            System.out.println("No new functions to generate; emitting the test only"
-                    + " (existing functions are read from the database).");
+            System.out.println("No new functions to generate; emitting the test only.");
         } else if ("deploy".equals(outputMode)) {
             // Deploy and verify every function in one transaction: commit only if each
             // function's signature matches its method, each read smoke-runs without a SQL
@@ -301,48 +327,126 @@ public class GenerateCommand implements Callable<Integer> {
                 System.out.println("Verified " + functions.size()
                         + " function(s) against the database (rolled back; no changes made)");
             }
-            new SqlFileWriter().write(outputDir, repoSpec.simpleName(), functions, force, ai.provenance());
-            System.out.println("Wrote SQL files to " + outputDir);
+            Path sqlFile = sqlFile(repoSpec.simpleName());
+            new SqlFileWriter().write(sqlFile, repoSpec.simpleName(), functions, force, ai.provenance());
+            System.out.println("Wrote " + sqlFile);
         }
 
         if (emitTest) {
-            emitRoundTripTest(repoSpec, functions);
+            emitRoundTripTest(repoSpec);
         }
 
         return 0;
     }
 
     /**
-     * Writes the generated functions to a test resource and a domain-level round-trip
-     * test source. The functions resource is always (re)written; the test source is left
-     * alone if it already exists (so hand edits survive) unless {@code --force}.
+     * Scaffolds the domain-level test for the repository.
+     *
+     * <p>The test is an acceptance gate, so it must load the very SQL that ships. In file mode that is
+     * the committed SQL file itself — referenced by path, never copied — so a partial regeneration, a
+     * run that generated nothing, or a reviewer's hand edit to the file is all reflected in what the
+     * test runs. Deploy mode has no committed file; there the test loads a snapshot of the functions
+     * as deployed, refreshed on every run.</p>
+     *
+     * <p>The test source belongs to the developer once it exists: it is never overwritten, whatever
+     * the flags. To re-scaffold, delete it.</p>
      */
-    private void emitRoundTripTest(RepositorySpec repoSpec, List<GeneratedFunction> functions)
-            throws IOException {
-        String functionsResource = "tieto/" + FunctionNaming.camelToSnake(repoSpec.simpleName()) + "_functions.sql";
-        Path resourcesDir = testResourcesDir != null ? testResourcesDir
-                : deriveTestDir("resources");
-        Path resourceFile = resourcesDir.resolve(functionsResource);
-        Files.createDirectories(resourceFile.getParent());
-        Files.writeString(resourceFile, functionsResourceSql(repoSpec, functions));
-        System.out.println("Wrote test resource " + resourceFile);
+    void emitRoundTripTest(RepositorySpec repoSpec) throws IOException {
+        Path functionsFile;
+        if ("deploy".equals(outputMode)) {
+            Path resourcesDir = testResourcesDir != null ? testResourcesDir
+                    : deriveTestDir("resources");
+            functionsFile = resourcesDir.resolve("tieto")
+                    .resolve(FunctionNaming.camelToSnake(repoSpec.simpleName()) + "_functions.sql");
+            Files.createDirectories(functionsFile.toAbsolutePath().getParent());
+            Files.writeString(functionsFile, fetchDeployedFunctionsSql(repoSpec));
+            System.out.println("Wrote snapshot of the deployed functions " + functionsFile);
+        } else {
+            functionsFile = sqlFile(repoSpec.simpleName());
+            if (!Files.exists(functionsFile)) {
+                System.err.println("Warning: " + functionsFile + " does not exist yet; the test loads"
+                        + " it, so generate the functions before running the test.");
+            }
+        }
 
         String packageName = packageOf(repoSpec.fullyQualifiedName());
-        RepositoryTestGenerator.Options options = new RepositoryTestGenerator.Options(
-                packageName, repoSpec.simpleName(), functionsResource, schemaSql, seedSql);
-        String source = new RepositoryTestGenerator().generate(repoSpec.methods(), options);
-
         Path sourceDirForTest = testOutputDir != null ? testOutputDir : deriveTestDir("java");
         Path testFile = sourceDirForTest
                 .resolve(packageName.replace('.', '/'))
                 .resolve(repoSpec.simpleName() + "RoundTripTest.java");
-        if (Files.exists(testFile) && !force) {
-            System.out.println("Skipping test " + testFile + " (already exists; use --force to overwrite)");
+        if (Files.exists(testFile)) {
+            System.out.println("Leaving " + testFile + " untouched (it already exists and is yours;"
+                    + " delete it to re-scaffold)");
             return;
         }
-        Files.createDirectories(testFile.getParent());
+
+        RepositoryTestGenerator.Options options = new RepositoryTestGenerator.Options(
+                packageName, repoSpec.simpleName(), moduleRelative(functionsFile), schemaSql,
+                effectiveSeedSql());
+        String source = new RepositoryTestGenerator().generate(repoSpec.methods(), options);
+        Files.createDirectories(testFile.toAbsolutePath().getParent());
         Files.writeString(testFile, source);
-        System.out.println("Wrote round-trip test " + testFile);
+        System.out.println("Wrote test scaffold " + testFile);
+    }
+
+    /** The seed resource the generated test loads, or {@code null} under {@code --no-seed}. */
+    String effectiveSeedSql() {
+        if (noSeed) {
+            return null;
+        }
+        return seedSql != null ? seedSql : DEFAULT_SEED_SQL;
+    }
+
+    /**
+     * The committed SQL file for a repository: {@code --output-file} when given, else
+     * {@code <output-dir>/<repository>.sql}. It is the single identity of the generated SQL — the
+     * skip check reads it, the writer merges into it, and the emitted test loads it.
+     */
+    Path sqlFile(String repositorySimpleName) {
+        if (outputFile != null) {
+            return outputFile;
+        }
+        return outputDir.resolve(FunctionNaming.camelToSnake(repositorySimpleName) + ".sql");
+    }
+
+    /**
+     * {@code file} as a path relative to the module root — the directory holding {@code src/main/java}
+     * in {@code --source-dir}, which is the working directory Maven, Gradle and IDEs run tests in —
+     * with forward slashes so the generated test is portable. Without a {@code src/main/java} segment
+     * the module root is unknown and the current directory is assumed.
+     */
+    String moduleRelative(Path file) {
+        Path root = moduleRoot().orElse(Path.of("")).toAbsolutePath().normalize();
+        Path rel = root.relativize(file.toAbsolutePath().normalize());
+        return rel.toString().replace('\\', '/');
+    }
+
+    private java.util.Optional<Path> moduleRoot() {
+        Path src = sourceDir.normalize();
+        int i = mainJavaSegment(src);
+        if (i < 0) {
+            return java.util.Optional.empty();
+        }
+        if (i == 0) {
+            Path root = src.getRoot();
+            return java.util.Optional.of(root != null ? root : Path.of(""));
+        }
+        Path prefix = src.subpath(0, i);
+        Path root = src.getRoot();
+        return java.util.Optional.of(root != null ? root.resolve(prefix) : prefix);
+    }
+
+    /** Index of the first {@code src/main/java} segment run in {@code path}, or -1. */
+    private static int mainJavaSegment(Path path) {
+        int n = path.getNameCount();
+        for (int i = 0; i + 3 <= n; i++) {
+            if (path.getName(i).toString().equals("src")
+                    && path.getName(i + 1).toString().equals("main")
+                    && path.getName(i + 2).toString().equals("java")) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -355,20 +459,17 @@ public class GenerateCommand implements Callable<Integer> {
     private Path deriveTestDir(String leaf) {
         Path src = sourceDir.normalize();
         int n = src.getNameCount();
-        for (int i = 0; i + 3 <= n; i++) {
-            if (src.getName(i).toString().equals("src")
-                    && src.getName(i + 1).toString().equals("main")
-                    && src.getName(i + 2).toString().equals("java")) {
-                Path rebuilt = Path.of("src", "test", leaf);
-                if (i > 0) {
-                    rebuilt = src.subpath(0, i).resolve(rebuilt);
-                }
-                if (i + 3 < n) {
-                    rebuilt = rebuilt.resolve(src.subpath(i + 3, n));
-                }
-                Path root = src.getRoot();
-                return root != null ? root.resolve(rebuilt) : rebuilt;
+        int i = mainJavaSegment(src);
+        if (i >= 0) {
+            Path rebuilt = Path.of("src", "test", leaf);
+            if (i > 0) {
+                rebuilt = src.subpath(0, i).resolve(rebuilt);
             }
+            if (i + 3 < n) {
+                rebuilt = rebuilt.resolve(src.subpath(i + 3, n));
+            }
+            Path root = src.getRoot();
+            return root != null ? root.resolve(rebuilt) : rebuilt;
         }
         System.err.println("Could not derive a test directory from --source-dir " + sourceDir
                 + " (no src/main/java segment); using it as-is. Pass --test-output-dir"
@@ -377,30 +478,9 @@ public class GenerateCommand implements Callable<Integer> {
     }
 
     /**
-     * The SQL the generated test deploys. In deploy mode every repository function
-     * (main and any {@code _spec_to_sql} helper) is already in the database, so the
-     * resource is read back complete via {@code pg_get_functiondef} regardless of
-     * how many were (re)generated this run. In file mode the database may not hold
-     * them, so this run's generated functions are used and an incomplete set (some
-     * versions skipped without {@code --force}) is warned about.
-     */
-    private String functionsResourceSql(RepositorySpec repoSpec, List<GeneratedFunction> functions) {
-        if ("deploy".equals(outputMode)) {
-            return fetchDeployedFunctionsSql(repoSpec);
-        }
-        if (functions.size() < repoSpec.methods().size()) {
-            System.err.println("Warning: the generated test fixture only contains the "
-                    + functions.size() + " function(s) generated this run; "
-                    + (repoSpec.methods().size() - functions.size()) + " already-present function(s)"
-                    + " are not in it. Re-run with --force for a complete, runnable test.");
-        }
-        return renderFunctionsSql(functions);
-    }
-
-    /**
      * Reads the {@code CREATE OR REPLACE FUNCTION} text of every repository function
      * (and {@code _spec_to_sql} helper) from the database via {@code pg_get_functiondef},
-     * so the emitted test deploys exactly what is deployed in production.
+     * so the deploy-mode test loads exactly what is deployed.
      */
     private String fetchDeployedFunctionsSql(RepositorySpec repoSpec) {
         List<String> expected = new ArrayList<>();
@@ -469,19 +549,6 @@ public class GenerateCommand implements Callable<Integer> {
         String authority = authEnd < 0 ? url.substring(schemeEnd + 3) : url.substring(schemeEnd + 3, authEnd);
         int at = authority.indexOf('@');
         return at > 0 && authority.lastIndexOf(':', at) >= 0;
-    }
-
-    /** Renders the functions as one SQL script, mirroring {@link SqlFileWriter}. */
-    private static String renderFunctionsSql(List<GeneratedFunction> functions) {
-        StringBuilder sb = new StringBuilder("-- Generated by tieto-generator (test fixture)\n\n");
-        for (GeneratedFunction func : functions) {
-            sb.append(func.sqlBody());
-            if (!func.sqlBody().endsWith(";")) {
-                sb.append(';');
-            }
-            sb.append("\n\n");
-        }
-        return sb.toString();
     }
 
     /**
@@ -581,15 +648,15 @@ public class GenerateCommand implements Callable<Integer> {
     }
 
     private boolean functionExistsInFile(String functionName, String repositoryName) {
-        Path outputFile = outputDir.resolve(FunctionNaming.camelToSnake(repositoryName) + ".sql");
-        if (!Files.exists(outputFile)) {
+        Path file = sqlFile(repositoryName);
+        if (!Files.exists(file)) {
             return false;
         }
         try {
-            return DeployedFunctions.declaredInFile(Files.readString(outputFile), functionName);
+            return DeployedFunctions.declaredInFile(Files.readString(file), functionName);
         } catch (IOException e) {
             throw new GeneratorException(
-                    "Failed to read " + outputFile + " to check for an existing function: "
+                    "Failed to read " + file + " to check for an existing function: "
                             + e.getMessage(), e);
         }
     }
