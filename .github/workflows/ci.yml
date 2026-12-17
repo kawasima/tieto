@@ -23,9 +23,47 @@ jobs:
           cache: maven
 
       # ubuntu-latest ships with Docker, so the *IntegrationTest classes run
-      # against Testcontainers PostgreSQL during `verify`.
-      - name: Build, test and verify
+      # against Testcontainers PostgreSQL during `verify`. `install` (not just
+      # `verify`) so the examples below resolve the snapshot built here.
+      - name: Build, test, verify and install
+        run: mvn -B --no-transfer-progress install
+
+      # The examples are standalone projects, not modules of this reactor, so the
+      # build above does not run their acceptance tests. Run them as a user would.
+      - name: Acceptance tests of the vanilla example
+        working-directory: examples/vanilla
         run: mvn -B --no-transfer-progress verify
+
+      - name: Acceptance tests of the Spring example
+        working-directory: examples/spring
+        run: mvn -B --no-transfer-progress verify
+
+      # Structural checks on the SQL the examples commit, exactly as a project
+      # would run them in its CI after review edits.
+      - name: Build the tieto CLI
+        run: mvn -B --no-transfer-progress -q package -pl tieto-generator -DskipTests
+
+      - name: tieto verify on the examples' committed SQL
+        env:
+          TIETO_DB_PASSWORD: tieto
+        run: |
+          (cd examples/vanilla && docker compose up -d)
+          for i in $(seq 1 60); do
+            # TCP inside the container only answers once init scripts have finished.
+            if (cd examples/vanilla && docker compose exec -T postgres \
+                  psql -h 127.0.0.1 -U tieto -d tieto_example -c 'SELECT 1 FROM orders LIMIT 1') >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          for example in vanilla spring; do
+            tieto-generator/target/tieto verify \
+              --source-dir examples/$example/src/main/java \
+              --repository net.unit8.tieto.example.domain.OrderRepository \
+              --output-dir examples/$example/src/main/resources/db \
+              --db-url jdbc:postgresql://localhost:5432/tieto_example --db-user tieto
+          done
+          (cd examples/vanilla && docker compose down)
 
       - name: Upload JaCoCo coverage
         if: always()
