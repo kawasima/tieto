@@ -16,36 +16,39 @@ import net.unit8.tieto.generator.parser.TypeDef;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * The structural checks, applied to the committed SQL file as a whole — the artifact that ships —
  * rather than to one run's AI output. {@code generate} runs them on the exact text it is about to
  * write (or keeps); {@code verify} runs them on the file as it is on disk, after any hand edit.
  *
- * <p>Two properties make the result mean something about the release. The database check applies
- * that text as one script, in its own order, as a migration tool or {@code psql} would — not the
- * parsed blocks one by one. And it does not depend on what the target database already holds:
- * before applying the script, inside the same always-rolled-back transaction, it drops every
- * function the artifact is responsible for (its blocks, their helpers, the current methods' names,
- * and anything carrying this repository's ownership marker), so a function missing from the file
- * cannot be covered by an old copy in the database.</p>
+ * <p>The database check applies that text as one script, in its own order, as a migration tool or
+ * {@code psql} would, to the database it is given, as that database is. It does not prepare the
+ * database: which state the file is checked against is the caller's choice, and each answers a
+ * different question. A database holding only the schema shows the file builds a fresh environment
+ * by itself; a database holding the previous functions shows the file can be applied over them
+ * ({@code CREATE OR REPLACE FUNCTION} cannot rename a parameter or change a return type). Run it
+ * against both when both matter.</p>
  */
 final class ArtifactVerifier {
 
     private ArtifactVerifier() {}
 
     /**
-     * Checks the file without a database: every current method has its block, and every block passes
-     * the same allowlist as AI output (only the expected {@code CREATE OR REPLACE FUNCTION}, its spec
-     * helper and tieto's ownership comment; no {@code SECURITY DEFINER}; the Specification binding
-     * contract).
+     * Checks the file without a database: every block belongs to this repository, every current
+     * method has its block, every block passes the same allowlist as AI output (only the expected
+     * {@code CREATE OR REPLACE FUNCTION}, its spec helper and tieto's ownership comment; no
+     * {@code SECURITY DEFINER}; the Specification binding contract), and a body calls a
+     * {@code _spec_to_sql} helper only if its block defines it.
      */
     static void checkStatically(RepositorySpec repoSpec, SqlFunctionFile file) {
         GeneratedSqlValidator validator = new GeneratedSqlValidator();
         List<String> problems = new ArrayList<>();
         Map<String, MethodSpec> current = currentMethods(repoSpec);
+        String prefix = FunctionNaming.camelToSnake(repoSpec.simpleName()) + "_";
+        Pattern shape = Pattern.compile("^" + Pattern.quote(prefix) + ".+_v\\d+$");
         for (String name : current.keySet()) {
             if (!file.has(name)) {
                 problems.add("no block for " + name + " (the current version of "
@@ -54,20 +57,33 @@ final class ArtifactVerifier {
         }
         for (Map.Entry<String, String> block : file.blocks().entrySet()) {
             String name = block.getKey();
+            if (!shape.matcher(name).matches()) {
+                problems.add(name + " is not a function of " + repoSpec.simpleName() + " (its functions"
+                        + " are named " + prefix + "<method>_v<N>); keep each repository's functions in"
+                        + " its own file.");
+                continue;
+            }
             MethodSpec method = current.get(name);
-            // A superseded or orphaned block has no current method to say whether it is a
-            // Specification function; its own helper declaration says so.
-            boolean spec = method != null ? method.hasSpecParameter()
-                    : block.getValue().toLowerCase(Locale.ROOT).contains(name + "_spec_to_sql");
+            GeneratedSqlValidator.CommittedBlock parsed;
             try {
-                validator.validateCommitted(block.getValue(), name, spec);
+                // A superseded or removed version has no current method to say whether it is a
+                // Specification function; the block's own declarations say so.
+                parsed = method != null
+                        ? validator.validateCommitted(block.getValue(), name, method.hasSpecParameter())
+                        : validator.validateCommitted(block.getValue(), name);
             } catch (GeneratorException e) {
                 problems.add(e.getMessage());
+                continue;
+            }
+            for (String owner : parsed.markerRepositories()) {
+                if (!owner.equals(repoSpec.simpleName())) {
+                    problems.add(name + " carries the ownership marker of " + owner + ", not "
+                            + repoSpec.simpleName() + "; keep each repository's functions in its own file.");
+                }
             }
             String helper = name + "_spec_to_sql";
-            String lower = block.getValue().toLowerCase(Locale.ROOT);
-            if (lower.contains(helper) && !declares(lower, helper)) {
-                problems.add(name + " calls " + helper + ", which the file does not define; a database"
+            if (parsed.calls(helper) && !parsed.declared().contains(helper)) {
+                problems.add(name + " calls " + helper + ", which its block does not define; a database"
                         + " built from this file would not have it.");
             }
         }
@@ -77,59 +93,17 @@ final class ArtifactVerifier {
         }
     }
 
-    private static boolean declares(String lowerSql, String function) {
-        return java.util.regex.Pattern.compile("function\\s+\"?" + java.util.regex.Pattern.quote(function) + "\"?\\s*\\(")
-                .matcher(lowerSql).find();
-    }
-
     /**
      * {@link #checkStatically} on {@code file}, then, inside a transaction that is always rolled back:
-     * drops what the artifact must provide itself, applies {@code text} as one script, and runs the
-     * signature, read-smoke and injection checks for the current methods.
+     * applies {@code text} as one script to the database as it is, and runs the signature, read-smoke
+     * and injection checks for the current methods.
      *
      * @param file the parsed form of {@code text}, for the static checks
      * @param text the exact SQL that is committed — what a migration tool would apply
      */
     static void verify(Connection conn, RepositorySpec repoSpec, SqlFunctionFile file, String text) {
         checkStatically(repoSpec, file);
-        new DirectDeployer().verifyScript(conn,
-                c -> dropProvidedFunctions(c, repoSpec, file),
-                text,
-                verificationsFor(repoSpec, repoSpec.methods()));
-    }
-
-    /**
-     * Drops, within the verification transaction, every visible function the artifact is responsible
-     * for, so applying the file is checked as on a database holding only the schema.
-     */
-    private static void dropProvidedFunctions(Connection conn, RepositorySpec repoSpec, SqlFunctionFile file) {
-        java.util.Set<String> names = new java.util.TreeSet<>(file.blocks().keySet());
-        names.addAll(currentMethods(repoSpec).keySet());
-        for (String name : List.copyOf(names)) {
-            names.add(name + "_spec_to_sql");
-        }
-        String sql = "SELECT p.oid::regprocedure::text FROM pg_proc p"
-                + " WHERE pg_function_is_visible(p.oid) AND (p.proname = ANY(?)"
-                + " OR obj_description(p.oid, 'pg_proc') LIKE ?)";
-        List<String> signatures = new ArrayList<>();
-        try (java.sql.PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setArray(1, conn.createArrayOf("text", names.toArray()));
-            ps.setString(2, net.unit8.tieto.generator.output.OwnershipMarker.PREFIX
-                    + "%repository=" + repoSpec.simpleName() + " %");
-            try (java.sql.ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    signatures.add(rs.getString(1));
-                }
-            }
-            try (java.sql.Statement stmt = conn.createStatement()) {
-                for (String signature : signatures) {
-                    stmt.execute("DROP FUNCTION " + signature);
-                }
-            }
-        } catch (java.sql.SQLException e) {
-            throw new GeneratorException("Could not set aside the existing functions before applying the"
-                    + " file (" + e.getMessage() + "). Verify against a database holding only the schema.", e);
-        }
+        new DirectDeployer().verifyScript(conn, text, verificationsFor(repoSpec, repoSpec.methods()));
     }
 
     private static Map<String, MethodSpec> currentMethods(RepositorySpec repoSpec) {

@@ -23,7 +23,9 @@ import java.util.concurrent.Callable;
  */
 @Command(name = "verify",
         description = "Verify the committed SQL file against the Repository interface and a database,"
-                + " without regenerating it. The database is left unchanged.")
+                + " without regenerating it. The file is applied to the database as it is, in a"
+                + " transaction that is always rolled back: a database with only the schema checks a"
+                + " fresh build, one with the previous functions checks an upgrade.")
 public final class VerifyCommand implements Callable<Integer> {
 
     @Option(names = "--source-dir", required = true, description = "Root directory of Java sources")
@@ -78,7 +80,7 @@ public final class VerifyCommand implements Callable<Integer> {
                 ArtifactVerifier.verify(conn, repoSpec, file, text);
             }
             System.out.println("Verified " + file.blocks().size() + " function block(s) of " + sqlFile
-                    + " (rolled back; no changes made)");
+                    + " (rolled back)");
             return 0;
         } catch (GeneratorException e) {
             System.err.println("Verification of " + sqlFile + " failed: " + e.getMessage());

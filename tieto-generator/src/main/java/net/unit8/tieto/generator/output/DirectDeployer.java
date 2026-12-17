@@ -69,22 +69,20 @@ public final class DirectDeployer {
     }
 
     /**
-     * Verifies a SQL <em>script</em> the way it will be applied: {@code prepare} runs first (to
-     * remove what could mask a gap in the script), then the script is executed as one statement
-     * batch, in its own order — exactly the text a migration tool or {@code psql} would apply — then
-     * each verification runs in its own savepoint. The transaction is always rolled back, so the
-     * database is left unchanged.
+     * Verifies a SQL <em>script</em> the way it will be applied: the script is executed as one
+     * statement batch, in its own order, against the database as it is — exactly the text a
+     * migration tool or {@code psql} would apply — then each verification runs in its own savepoint.
+     * The transaction is always rolled back, which undoes every transactional change; what
+     * PostgreSQL does not roll back (a sequence advanced by {@code nextval}, effects outside the
+     * database) is not undone, so use a database meant for verification.
      *
      * @param conn the database connection (no transaction in progress; needs CREATE FUNCTION rights)
-     * @param prepare runs inside the transaction before the script
      * @param script the SQL text exactly as it is (or will be) committed
      * @param verifications checks to run after the script
      */
-    public void verifyScript(Connection conn, DeployVerification prepare, String script,
-                             List<DeployVerification> verifications) {
+    public void verifyScript(Connection conn, String script, List<DeployVerification> verifications) {
         beginTransaction(conn);
         try {
-            prepare.verify(conn);
             try (Statement stmt = conn.createStatement()) {
                 stmt.execute(script);
             } catch (SQLException e) {

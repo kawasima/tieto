@@ -56,15 +56,48 @@ public final class GeneratedSqlValidator {
      * every function it writes. Anything else a reviewer added to the block (a {@code GRANT}, a
      * {@code SECURITY DEFINER}, a second function) is rejected exactly as it would be from the AI.
      */
-    public void validateCommitted(String sql, String expectedFunctionName, boolean allowSpecHelper) {
-        validate(sql, expectedFunctionName, allowSpecHelper, true);
+    public CommittedBlock validateCommitted(String sql, String expectedFunctionName, boolean allowSpecHelper) {
+        return validate(sql, expectedFunctionName, allowSpecHelper, true);
+    }
+
+    /**
+     * {@link #validateCommitted(String, String, boolean)} for a block with no current method to say
+     * whether it is a Specification function (a superseded or removed version): the block's own
+     * statements decide — it is one if it declares {@code <name>_spec_to_sql}.
+     */
+    public CommittedBlock validateCommitted(String sql, String expectedFunctionName) {
+        boolean declaresHelper = false;
+        for (String statement : splitTopLevelStatements(sql)) {
+            Matcher head = CREATE_FUNCTION_HEAD.matcher(statement);
+            if (head.lookingAt() && functionName(head).equals(expectedFunctionName + "_spec_to_sql")) {
+                declaresHelper = true;
+            }
+        }
+        return validate(sql, expectedFunctionName, declaresHelper, true);
+    }
+
+    /**
+     * What a valid committed block contains, as parsed rather than as text: the functions its
+     * statements create, the {@code repository=} recorded by each tieto ownership comment, and the
+     * function bodies with literals and comments blanked out — what the bodies actually execute.
+     */
+    public record CommittedBlock(Set<String> declared, Set<String> markerRepositories, String bodyCode) {
+
+        /** Whether a body calls {@code function}, outside literals and comments. */
+        public boolean calls(String function) {
+            return Pattern.compile("(?i)(?<![\\w$\"])\"?" + Pattern.quote(function) + "\"?\\s*\\(")
+                    .matcher(bodyCode).find();
+        }
     }
 
     private static final Pattern OWNERSHIP_COMMENT = Pattern.compile(
-            "(?is)\\s*COMMENT\\s+ON\\s+FUNCTION\\s+(?:\"([^\"]+)\"|([A-Za-z_]\\w*))\\s+IS\\s+'(?:[^']|'')*'\\s*");
+            "(?is)\\s*COMMENT\\s+ON\\s+FUNCTION\\s+(?:\"([^\"]+)\"|([A-Za-z_]\\w*))\\s+IS\\s+'((?:[^']|'')*)'\\s*");
 
-    private void validate(String sql, String expectedFunctionName, boolean allowSpecHelper,
+    private CommittedBlock validate(String sql, String expectedFunctionName, boolean allowSpecHelper,
                           boolean allowOwnershipComments) {
+        Set<String> declared = new LinkedHashSet<>();
+        Set<String> markerRepositories = new LinkedHashSet<>();
+        StringBuilder bodyCode = new StringBuilder();
         Set<String> allowed = new LinkedHashSet<>();
         allowed.add(expectedFunctionName);
         if (allowSpecHelper) {
@@ -98,6 +131,11 @@ public final class GeneratedSqlValidator {
                                 + " comments on an unexpected function '" + commented
                                 + "'; expected one of " + allowed);
                     }
+                    String text = comment.group(3).replace("''", "'");
+                    if (text.startsWith(net.unit8.tieto.generator.output.OwnershipMarker.PREFIX)) {
+                        markerRepositories.add(String.valueOf(
+                                net.unit8.tieto.generator.output.OwnershipMarker.repositoryOf(text)));
+                    }
                     continue;
                 }
             }
@@ -116,6 +154,11 @@ public final class GeneratedSqlValidator {
             }
             if (name.equals(expectedFunctionName)) {
                 definedExpected = true;
+            }
+            declared.add(name);
+            String code = functionBody(statement);
+            if (code != null) {
+                bodyCode.append(stripLiteralsAndComments(code)).append('\n');
             }
             checkNotSecurityDefiner(statement, name);
             if (allowSpecHelper) {
@@ -140,6 +183,8 @@ public final class GeneratedSqlValidator {
                     "Generated SQL does not define the expected function "
                             + expectedFunctionName);
         }
+        return new CommittedBlock(Set.copyOf(declared), Set.copyOf(markerRepositories),
+                bodyCode.toString());
     }
 
     /**

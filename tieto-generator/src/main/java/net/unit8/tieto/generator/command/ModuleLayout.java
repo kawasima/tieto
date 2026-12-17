@@ -145,25 +145,23 @@ final class ModuleLayout {
 
     /**
      * Records the committed SQL file for {@code scaffold-test}, the one command allowed to move it.
-     * Moving refuses to leave the functions behind: the old file must have been moved to the new
-     * location first.
+     * A move is accepted only once the old file is gone: while it exists, whatever the new location
+     * holds, it may hold functions — a superseded version no current method refers to, which neither
+     * {@code generate} nor {@code verify} would miss — that the new file lacks. Moving the file
+     * itself ({@code git mv}) carries every block across.
      */
     Path bindArtifact(String repositorySimpleName, SqlArtifactOptions options) {
         Optional<Path> recorded = recordedArtifact(repositorySimpleName);
         Path target = options.explicit(repositorySimpleName)
                 .orElseGet(() -> recorded.orElseGet(() -> SqlArtifactOptions.defaultFile(repositorySimpleName)));
-        if (recorded.isPresent() && !same(recorded.get(), target)) {
+        if (recorded.isPresent() && !same(recorded.get(), target) && Files.exists(recorded.get())) {
             Path old = recorded.get();
-            if (Files.exists(old) && !Files.exists(target)) {
-                throw new GeneratorException("The committed SQL file is " + relative(old) + ". Move it"
-                        + " first (e.g. `git mv " + relative(old) + " " + relative(target) + "`), then run"
-                        + " this again; otherwise the next generate would start an empty file and the"
-                        + " functions in the old one would no longer be tested.");
-            }
-            if (Files.exists(old)) {
-                System.err.println("Warning: " + relative(old) + " still exists but is no longer the"
-                        + " committed SQL file; delete it so nothing loads it by mistake.");
-            }
+            throw new GeneratorException("The committed SQL file is " + relative(old) + ", and it still"
+                    + " exists. Move the file itself (e.g. `git mv " + relative(old) + " "
+                    + relative(target) + "`), then run this again. If " + relative(target) + " already"
+                    + " exists, first copy into it every block of " + relative(old) + " it lacks, then"
+                    + " delete " + relative(old) + ": superseded versions are in no current method, so"
+                    + " no later check would notice them missing.");
         }
         if (writePointer(repositorySimpleName, target)) {
             System.out.println("Recorded " + relative(target) + " as the committed SQL file in "

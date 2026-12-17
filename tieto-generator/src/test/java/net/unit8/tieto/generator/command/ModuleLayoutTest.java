@@ -67,7 +67,16 @@ class ModuleLayoutTest {
         Path moved = module.resolve("db/R__orders.sql");
         assertThatThrownBy(() -> layout.bindArtifact("OrderRepository", options(null, moved)))
                 .isInstanceOf(GeneratorException.class)
-                .hasMessageContaining("Move it first");
+                .hasMessageContaining("git mv");
+
+        // A target that already exists is no evidence it holds the old file's superseded versions.
+        Files.createDirectories(moved.getParent());
+        Files.writeString(moved, "-- only the current versions\n");
+        assertThatThrownBy(() -> layout.bindArtifact("OrderRepository", options(null, moved)))
+                .as("refused while the old file still exists, whatever the target holds")
+                .isInstanceOf(GeneratorException.class)
+                .hasMessageContaining("superseded");
+        Files.delete(moved);
         assertThat(layout.resolveArtifact("OrderRepository", options(null, null)))
                 .as("the record is unchanged after a refused move").isEqualTo(old);
 

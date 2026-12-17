@@ -117,11 +117,10 @@ public class GenerateCommand implements Callable<Integer> {
             description = "In file mode, verify the whole SQL file as it will be committed — the"
                     + " functions generated now merged with those already in it, or the file as it is"
                     + " when nothing is generated — before writing: apply the file's exact text as"
-                    + " one script, with the repository's existing functions set aside, and run the"
-                    + " signature/read-smoke/injection checks, inside a transaction that is always"
-                    + " rolled back; refuse to write (exit 2) if any fails."
-                    + " On by default; --no-verify skips it. Needs a dev/CI database with CREATE"
-                    + " FUNCTION rights; the database is left unchanged. Deploy mode always verifies."
+                    + " one script to the database as it is, and run the signature/read-smoke/injection"
+                    + " checks, inside a transaction that is always rolled back; refuse to write"
+                    + " (exit 2) if any fails. On by default; --no-verify skips it. Needs a database"
+                    + " meant for verification, with CREATE FUNCTION rights. Deploy mode always verifies."
                     + " To re-check the file after a hand edit, run `tieto verify`.")
     private boolean verify;
 
@@ -309,7 +308,7 @@ public class GenerateCommand implements Callable<Integer> {
                 return 2;
             }
             System.out.println("Verified " + sqlFile + " (" + committed.blocks().size()
-                    + " function block(s)) against the database (rolled back; no changes made)");
+                    + " function block(s)) against the database (rolled back)");
         }
         if (!functions.isEmpty()) {
             committed.save(sqlFile);

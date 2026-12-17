@@ -65,7 +65,7 @@ class DirectDeployerIntegrationTest {
             // A verification that actually exercises the function (proving it was created) must
             // still leave nothing behind — verifyScript always rolls back.
             new DirectDeployer().verifyScript(
-                    conn, c -> { },
+                    conn,
                     "CREATE OR REPLACE FUNCTION verify_only_v1() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;",
                     List.of(c -> {
                         try (Statement stmt = c.createStatement();
@@ -85,7 +85,7 @@ class DirectDeployerIntegrationTest {
     void verifyScriptThrowsAndPersistsNothingWhenAVerificationFails() throws SQLException {
         try (Connection conn = newConnection()) {
             assertThatThrownBy(() -> new DirectDeployer().verifyScript(
-                    conn, c -> { },
+                    conn,
                     "CREATE OR REPLACE FUNCTION verify_fail_v1() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;",
                     List.of(c -> {
                         throw new GeneratorException("signature mismatch");

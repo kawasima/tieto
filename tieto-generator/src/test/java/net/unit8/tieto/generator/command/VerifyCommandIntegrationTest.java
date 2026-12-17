@@ -153,18 +153,51 @@ class VerifyCommandIntegrationTest {
     }
 
     @Test
-    void aFunctionMissingFromTheFileIsNotCoveredByAnOldCopyInTheDatabase() throws IOException, SQLException {
-        // The verification database still has the helper from an earlier deploy; a database built
-        // from this file would not.
-        sql("CREATE OR REPLACE FUNCTION order_repository_a_v1() RETURNS BIGINT LANGUAGE sql AS $$ SELECT 1::BIGINT $$");
-        sql("COMMENT ON FUNCTION order_repository_a_v1() IS"
-                + " 'tieto:generated repository=OrderRepository method=a version=1'");
+    void aFunctionMissingFromTheFileFailsOnADatabaseHoldingOnlyTheSchema() throws IOException {
+        // Which state the file is checked against is the caller's choice; a schema-only database
+        // (as in CI) is the one that shows the file builds an environment by itself.
+        Files.writeString(sqlFile, CALLER_BLOCK);
+        assertThat(verify()).isEqualTo(1);
+        assertThat(fx.err()).contains("order_repository_a_v1");
+    }
+
+    @Test
+    void renamingAParameterOfAnExistingFunctionFailsAsTheUpgradeWould() throws IOException, SQLException {
+        // The released function names its parameter p_id; a regeneration calling it order_id is fine
+        // on a fresh database, but CREATE OR REPLACE cannot apply it over the released one.
+        sql("CREATE OR REPLACE FUNCTION order_repository_find_by_id_v1(p_id BIGINT) RETURNS JSONB"
+                + " LANGUAGE sql AS $$ SELECT NULL::jsonb $$");
         try {
-            Files.writeString(sqlFile, CALLER_BLOCK);
+            Files.writeString(sqlFile, GOOD.replace("p_id", "order_id"));
             assertThat(verify()).isEqualTo(1);
-            assertThat(fx.err()).contains("order_repository_a_v1");
+            assertThat(fx.err()).contains("input parameter \"p_id\"");
+            assertThat(existing("order_repository_find_by_id_v1"))
+                    .as("the released function is left as it was").isTrue();
         } finally {
-            sql("DROP FUNCTION order_repository_a_v1()");
+            sql("DROP FUNCTION order_repository_find_by_id_v1(BIGINT)");
+        }
+    }
+
+    @Test
+    void replacingAFunctionAViewDependsOnPasses() throws IOException, SQLException {
+        // Same signature, new body: CREATE OR REPLACE applies over a dependent view, so must verify.
+        sql("CREATE OR REPLACE FUNCTION order_repository_find_by_id_v1(p_id BIGINT) RETURNS JSONB"
+                + " LANGUAGE sql AS $$ SELECT NULL::jsonb $$");
+        sql("CREATE VIEW order_one AS SELECT order_repository_find_by_id_v1(1) AS o");
+        try {
+            Files.writeString(sqlFile, GOOD);
+            assertThat(verify()).as(fx.err()).isZero();
+        } finally {
+            sql("DROP VIEW order_one");
+            sql("DROP FUNCTION order_repository_find_by_id_v1(BIGINT)");
+        }
+    }
+
+    private boolean existing(String function) throws SQLException {
+        try (Connection conn = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             Statement stmt = conn.createStatement()) {
+            return stmt.executeQuery("SELECT 1 FROM pg_proc WHERE proname = '" + function + "'").next();
         }
     }
 

@@ -90,4 +90,46 @@ class ArtifactVerifierTest {
                         + "\nCOMMENT ON FUNCTION pg_sleep IS 'tieto:generated';")))
                 .hasMessageContaining("unexpected function 'pg_sleep'");
     }
+
+    private SqlFunctionFile currentPlus(String name, String sql) {
+        SqlFunctionFile file = fileWith("order_repository_find_by_id_v1",
+                function("order_repository_find_by_id_v1", "") + "\n" + MARKER);
+        file.putAll(List.of(new GeneratedFunction(name, sql, null)));
+        return file;
+    }
+
+    @Test
+    void aBlockOfAnotherRepositoryIsRefused() {
+        assertThatThrownBy(() -> ArtifactVerifier.checkStatically(repo,
+                currentPlus("customer_repository_find_all_v1", function("customer_repository_find_all_v1", ""))))
+                .hasMessageContaining("customer_repository_find_all_v1 is not a function of OrderRepository");
+    }
+
+    @Test
+    void aBlockMarkedByAnotherRepositoryIsRefused() {
+        // OrderRepositoryItem's functions share the order_repository_ prefix; its marker tells them apart.
+        String name = "order_repository_item_find_all_v1";
+        assertThatThrownBy(() -> ArtifactVerifier.checkStatically(repo, currentPlus(name, function(name, "")
+                + "\nCOMMENT ON FUNCTION " + name + " IS 'tieto:generated repository=OrderRepositoryItem method=findAll version=1';")))
+                .hasMessageContaining("ownership marker of OrderRepositoryItem");
+    }
+
+    @Test
+    void aHelperCalledButNotDefinedIsCaught() {
+        String name = "order_repository_find_by_spec_v1";
+        String body = "CREATE OR REPLACE FUNCTION " + name + "(p bigint) RETURNS jsonb LANGUAGE sql"
+                + " AS $$ SELECT " + name + "_spec_to_sql(NULL::jsonb)::jsonb $$;";
+        assertThatThrownBy(() -> ArtifactVerifier.checkStatically(repo, currentPlus(name, body)))
+                .hasMessageContaining("calls " + name + "_spec_to_sql, which its block does not define");
+    }
+
+    @Test
+    void aHelperMentionedOnlyInACommentOrALiteralIsNotACall() {
+        String name = "order_repository_find_by_spec_v1";
+        String body = "CREATE OR REPLACE FUNCTION " + name + "(p bigint) RETURNS jsonb LANGUAGE sql AS $$\n"
+                + "  -- was: " + name + "_spec_to_sql(spec)\n"
+                + "  SELECT to_jsonb('" + name + "_spec_to_sql(x)'::text) $$;";
+        assertThatCode(() -> ArtifactVerifier.checkStatically(repo, currentPlus(name, body)))
+                .doesNotThrowAnyException();
+    }
 }
