@@ -51,7 +51,9 @@ jobs:
           TIETO_DB_PASSWORD: tieto
         run: |
           for example in vanilla spring; do
-            docker run -d --name verify-db -p 55432:5432 \
+            # Let Docker pick a free host port: a fixed one can collide with an
+            # ephemeral port already taken on the runner.
+            docker run -d --name verify-db -p 127.0.0.1::5432 \
               -e POSTGRES_DB=tieto_example -e POSTGRES_USER=tieto -e POSTGRES_PASSWORD=tieto \
               postgres:16 >/dev/null
             for i in $(seq 1 60); do
@@ -60,11 +62,12 @@ jobs:
             done
             docker exec -i verify-db psql -v ON_ERROR_STOP=1 -q -U tieto -d tieto_example \
               < examples/$example/src/main/resources/db/01_schema.sql
+            port=$(docker port verify-db 5432/tcp | head -n1 | sed 's/.*://')
             tieto-generator/target/tieto verify \
               --source-dir examples/$example/src/main/java \
               --repository net.unit8.tieto.example.domain.OrderRepository \
               --output-dir examples/$example/src/main/resources/db \
-              --db-url jdbc:postgresql://localhost:55432/tieto_example --db-user tieto
+              --db-url jdbc:postgresql://127.0.0.1:$port/tieto_example --db-user tieto
             docker rm -f verify-db >/dev/null
           done
 
